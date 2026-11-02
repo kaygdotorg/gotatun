@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   function via `MtuWatcher::get`.
 - The `TunChannelTx` type no longer implements IPv4 reassembly. `new_udp_tunnel_channel` now returns
   a `IpDefrag<TunChannelTx>` instead, where `IpDefrag` implements reassembly for any `IpSend`.
+- A peer allocates its session ring on its first established session instead of when it is added,
+  so a peer that never connects no longer holds about 9 KiB of session slots.
 
 ### Fixed
 - Read `CLOCK_MONOTONIC` on watchOS, as on macOS, iOS and tvOS. watchOS has no `CLOCK_BOOTTIME`,
