@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `IpDefrag<TunChannelTx>` instead, where `IpDefrag` implements reassembly for any `IpSend`.
 - A peer allocates its session ring on its first established session instead of when it is added,
   so a peer that never connects no longer holds about 9 KiB of session slots.
+- A peer keeps its allowed IPs as a compact list instead of a second trie; the device-wide trie
+  still routes packets. This saves about 6 KiB per peer.
 
 ### Fixed
 - Read `CLOCK_MONOTONIC` on watchOS, as on macOS, iOS and tvOS. watchOS has no `CLOCK_BOOTTIME`,
