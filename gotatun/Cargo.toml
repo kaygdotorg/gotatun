@@ -26,6 +26,7 @@ name = "main"
 
 [dependencies]
 base64 = { workspace = true }
+bitfield-struct = { workspace = true }
 bytes = { workspace = true }
 duplicate = { workspace = true, default-features = false }
 either = { workspace = true }

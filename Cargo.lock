@@ -879,6 +879,7 @@ name = "gotatun"
 version = "0.11.0"
 dependencies = [
  "base64",
+ "bitfield-struct",
  "bytes",
  "criterion",
  "duplicate",
