@@ -73,13 +73,20 @@ impl BufferedIpSend {
                 .await
                 .expect("Deadlock on IpSend. There must be no more than one IpSend active at any given time.");
 
+            let mut refused: u64 = 0;
             while let Some(packet) = rx.recv().await {
                 if let Err(e) = inner.send(packet).await {
                     if is_fatal_tun_error(&e) {
                         tracing::error!("TUN device was deleted: {e}");
                         break;
                     }
-                    tracing::error!("Error sending IP packet: {e}");
+                    // The device refused this one packet; the next one may be fine.
+                    refused += 1;
+                    if refused.is_power_of_two() {
+                        tracing::warn!(
+                            "Dropped IP packet the TUN device refused ({refused} so far): {e}"
+                        );
+                    }
                 }
             }
 
@@ -145,6 +152,7 @@ impl<I: IpRecv> BufferedIpRecv<I> {
         let drop_guard = token.clone().drop_guard();
 
         let task = async move {
+            let mut dropped: u64 = 0;
             loop {
                 match inner.recv(&mut pool).await {
                     Ok(packets) => {
@@ -159,7 +167,13 @@ impl<I: IpRecv> BufferedIpRecv<I> {
                             tracing::error!("TUN device was deleted: {e}");
                             break;
                         }
-                        tracing::error!("Error receiving IP packet: {e}");
+                        // One frame we could not decode: drop it and read the next. Yield so
+                        // a device that keeps failing cannot spin this worker.
+                        dropped += 1;
+                        if dropped.is_power_of_two() {
+                            tracing::warn!("Dropped undecodable IP packet ({dropped} so far): {e}");
+                        }
+                        tokio::task::yield_now().await;
                     }
                 }
             }
@@ -203,17 +217,16 @@ impl<I: IpRecv> IpRecv for BufferedIpRecv<I> {
 
 /// Checks if an I/O error indicates the TUN device has been deleted or is unusable.
 ///
-/// `InvalidData` and `InvalidInput` are not fatal: they describe one frame (a header the reader
-/// refuses to decode, or a packet the device refuses to take), and the next frame may be fine.
+/// Only a gone device counts. `InvalidData` and `InvalidInput` describe one frame (a malformed
+/// header we refuse to decode, a packet the device refuses to take) and are not fatal: anything
+/// on the host able to send a raw packet could otherwise stop a whole direction of traffic
+/// with one bad frame (#260).
 fn is_fatal_tun_error(err: &io::Error) -> bool {
-    // A closed descriptor means the device is gone on every Unix, including macOS's utun.
-    #[cfg(unix)]
-    if err.raw_os_error() == Some(libc::EBADF) {
-        return true;
-    }
-
     #[cfg(target_os = "linux")]
-    if matches!(err.raw_os_error(), Some(libc::EBADFD) | Some(libc::ENODEV)) {
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF) | Some(libc::EBADFD) | Some(libc::ENODEV)
+    ) {
         return true;
     }
 
@@ -258,7 +271,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use zerocopy::IntoBytes;
 
-    /// An [`IpRecv`] that returns scripted results, then waits forever.
+    /// Hands out scripted receive results, then waits forever.
     struct Script(VecDeque<io::Result<Vec<Packet<Ip>>>>);
 
     impl IpRecv for Script {
@@ -277,7 +290,7 @@ mod tests {
         }
     }
 
-    /// An IPv4 packet of `len` bytes, tagged with `id` in its identification field.
+    /// An IP packet of `len` bytes, identified by `id` in bytes 4..6 (the IPv4 identification).
     fn packet(len: usize, id: u16) -> Packet<Ip> {
         let mut bytes = BytesMut::zeroed(len);
         bytes[0] = 0x45;
@@ -290,15 +303,20 @@ mod tests {
         BufferedIpRecv::new(64, PacketBufPool::new(1), inner, CancellationToken::new()).await
     }
 
-    /// A frame the TUN reader refuses is dropped, and the next frame still arrives.
+    /// One frame the TUN reader refuses (malformed headers) is dropped; the next frame still
+    /// reaches encryption. Before #260 it was taken for a deleted device and stopped the whole
+    /// outbound direction.
     #[tokio::test]
-    async fn bad_frame_does_not_stop_the_reader() {
+    async fn bad_frame_is_dropped_and_the_next_one_passes() {
         let mut recv = scripted_recv(vec![
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid IPv6 extension header length",
+                "invalid IPv6 extension length",
             )),
-            Err(io::Error::new(io::ErrorKind::InvalidInput, "bad frame")),
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bad virtio header",
+            )),
             Ok(vec![packet(1400, 7)]),
         ])
         .await;
@@ -316,10 +334,9 @@ mod tests {
         assert_eq!(ids, [7]);
     }
 
-    /// A closed TUN descriptor still stops the reader, on every Unix.
-    #[cfg(unix)]
+    /// A gone device still ends the reader, so the device can report it.
     #[tokio::test]
-    async fn closed_descriptor_stops_the_reader() {
+    async fn device_gone_still_stops_the_reader() {
         let mut recv = scripted_recv(vec![Err(io::Error::from_raw_os_error(libc::EBADF))]).await;
         let mut pool = PacketBufPool::new(1);
 
