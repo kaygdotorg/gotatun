@@ -61,6 +61,7 @@ gotatun = { workspace = true, features = ["socket"] }
 hex = { workspace = true }
 rand10 = { workspace = true, features = ["std_rng"] }
 test-log = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
