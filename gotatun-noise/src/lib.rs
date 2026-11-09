@@ -380,6 +380,12 @@ impl<R: Rng + Send> Tunn<R> {
         !self.packet_queue.is_empty()
     }
 
+    /// Return the queue length while peer state is locked, before reserving packet sequence slots.
+    #[doc(hidden)]
+    pub fn queued_packet_count(&self) -> usize {
+        self.packet_queue.len()
+    }
+
     /// Select a receive session without running AEAD or mutating replay state.
     ///
     /// The caller sends `Decrypt` work to a worker and commits its replay counter only when its
