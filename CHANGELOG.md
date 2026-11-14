@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has no clocks, and for the WASI targets.
 - Add `Stats::confirmed_endpoint`: the source of the latest packet that proved the sender holds the
   peer's key. Unlike the endpoint, an unauthenticated handshake initiation never moves it.
+- Add `Device::rehandshake`, which sends a new handshake initiation at once even while a session is
+  active, for example right after a peer's endpoint changed. The active session keeps carrying
+  data until the new handshake completes.
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
