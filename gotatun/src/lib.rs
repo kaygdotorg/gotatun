@@ -26,6 +26,8 @@ pub(crate) mod aqm;
 pub mod device;
 #[cfg(feature = "device")]
 mod diag;
+#[cfg(feature = "device")]
+mod priority;
 pub mod tun;
 pub mod udp;
 
