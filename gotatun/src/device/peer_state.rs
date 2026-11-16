@@ -67,6 +67,10 @@ pub struct PeerState {
 
     /// Notified whenever a handshake that we initiated completes.
     handshake_completed: watch::Sender<()>,
+
+    /// CoDel state for this peer's receive path (idle when `GOTATUN_AQM=off` or off Linux).
+    /// Lives here because in-order delivery already holds the peer lock.
+    pub(crate) aqm: crate::aqm::Codel,
 }
 
 /// Canonicalizes and deduplicates route metadata while preserving the old trie iteration order.
@@ -102,6 +106,7 @@ impl PeerState {
             #[cfg(feature = "daita")]
             daita: None,
             handshake_completed: watch::Sender::new(()),
+            aqm: crate::aqm::Codel::default(),
         }
     }
 
