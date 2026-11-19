@@ -28,6 +28,7 @@ name = "main"
 base64 = { workspace = true }
 bitfield-struct = { workspace = true }
 bytes = { workspace = true }
+concurrent-queue = "2.5.0"
 duplicate = { workspace = true, default-features = false }
 either = { workspace = true }
 eyre = { workspace = true }

@@ -879,6 +879,7 @@ dependencies = [
  "base64",
  "bitfield-struct",
  "bytes",
+ "concurrent-queue",
  "criterion",
  "duplicate",
  "either",
