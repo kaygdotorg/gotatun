@@ -63,6 +63,8 @@ use core::time::Duration;
 
 pub use psk::PresharedKey;
 pub use timers::TimerParams;
+#[doc(hidden)]
+pub use timers::{TIMER_TICK, TimerHook};
 
 const MAX_QUEUE_DEPTH: usize = 256;
 /// number of sessions in the ring, better keep a PoT.
@@ -229,6 +231,8 @@ impl<R: Rng + Send> Tunn<R> {
     pub fn reset(&mut self) {
         self.clear_all();
         self.handshake.reset();
+        // A configured persistent keepalive is owed at once again (#260, J1111).
+        self.reschedule_timers(Duration::ZERO);
     }
 
     /// Update the private key and clear existing sessions.
@@ -699,6 +703,8 @@ impl<R: Rng + Send> Tunn<R> {
         }
         self.timer_tick(TimerName::TimeLastPacketSent);
         self.update_rekey_timeout();
+        // The retry and give-up deadlines start now (#260, J1111).
+        self.reschedule_timers(Duration::ZERO);
 
         self.tx_bytes += packet.as_bytes().len();
 
