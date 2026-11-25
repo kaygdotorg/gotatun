@@ -31,6 +31,7 @@ harness = false
 name = "main"
 
 [dependencies]
+foldhash = "0.2"
 base64 = { workspace = true }
 bitfield-struct = { workspace = true }
 bytes = { workspace = true }

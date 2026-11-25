@@ -55,6 +55,7 @@
 #[allow(unused_imports)]
 pub(crate) use gotatun_noise::side_port::{MARK, MARK_OFFSET, MAX_LEN, clear, eligible, is_marked, mark};
 
+use crate::packet_hash::PacketHash;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -86,7 +87,7 @@ pub(crate) fn wanted() -> bool {
 /// [`BulkRecency::PRUNE_AT`], so it stays as small as the set of peers with live bulk.
 #[derive(Default)]
 pub(crate) struct BulkRecency {
-    last_bulk: HashMap<SocketAddr, Instant>,
+    last_bulk: HashMap<SocketAddr, Instant, PacketHash>,
 }
 
 impl BulkRecency {
