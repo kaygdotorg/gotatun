@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add `Device::rehandshake`, which sends a new handshake initiation at once even while a session is
   active, for example right after a peer's endpoint changed. The active session keeps carrying
   data until the new handshake completes.
+- Add `DeviceRead::peer_keys`, which lists the installed peers' public keys without locking each
+  peer.
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
