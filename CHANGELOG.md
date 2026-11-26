@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Take the monotonic clock and the handshake timestamp's clock from `web-time` on `wasm` targets.
   This makes the `noise` module build for `wasm32-unknown-unknown`, where the standard library
   has no clocks, and for the WASI targets.
+- Add `DeviceRead::peer_keys`, which lists the installed peers' public keys without locking each
+  peer.
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
