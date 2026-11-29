@@ -331,16 +331,11 @@ impl IpRecv for TunDevice {
             ));
         }
 
-        // Keep one oversized scratch allocation per TUN device. The packet pool still owns the
-        // returned packet, so its lifetime is independent of the next read into this buffer.
-        let mut packet = pool.get();
-        packet.buf_mut().clear();
-        packet.buf_mut().extend_from_slice(&read_buf[..n]);
-        drop(read_buf);
-
         if self.state.vnet_header {
-            tso::new_tso_iter_from_vnet(packet)
+            tso::new_tso_iter_from_vnet_read(read_buf, n, pool)
         } else {
+            let packet = tso::copy_ip_with_headroom(&read_buf[..n], pool);
+            drop(read_buf);
             let packet = packet
                 .try_into_ip()
                 .map_err(|e| io::Error::other(e.to_string()))?;
