@@ -901,7 +901,89 @@ mod gro {
     use std::io::{self, IoSliceMut};
     use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
     use tokio::io::Interest;
+
+    /// Target unpacked datagrams per receive turn when UDP GRO combines datagrams.
+    const DEFAULT_RX_TARGET_DATAGRAMS: usize = 64;
+
+    /// Read the test override once per process. Zero lets tests use full batches.
+    fn rx_target_datagrams() -> usize {
+        static TARGET: OnceLock<usize> = OnceLock::new();
+        *TARGET.get_or_init(|| {
+            let raw = std::env::var("GOTATUN_RX_TARGET_DATAGRAMS").ok();
+            parse_rx_target_datagrams(raw.as_deref())
+        })
+    }
+
+    /// Use the default when the test override is missing or invalid.
+    fn parse_rx_target_datagrams(raw: Option<&str>) -> usize {
+        raw.and_then(|raw| raw.trim().parse().ok())
+            .unwrap_or(DEFAULT_RX_TARGET_DATAGRAMS)
+    }
+
+    /// Per-socket state that chooses how many `recvmmsg` slots to request on each receive turn
+    /// (#260, J1402).
+    ///
+    /// Remaining datagrams stay in the kernel UDP receive buffer (no dropping), allowing decrypt
+    /// completions and outgoing sends to interleave sooner when GRO delivers many segments per
+    /// message.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct RecvBatchState {
+        /// Target unpacked datagrams per turn. Zero disables adaptation.
+        target_datagrams: usize,
+        /// Exponentially smoothed segments-per-message ratio in fixed-point eighths (`8` = 1.0).
+        segs_per_msg_x8: usize,
+    }
+
+    impl RecvBatchState {
+        /// Initialise state from a parsed configuration with a neutral 1.0 segment/message prior.
+        fn new(target_datagrams: usize) -> Self {
+            Self {
+                target_datagrams,
+                segs_per_msg_x8: 8,
+            }
+        }
+
+        /// Initialise state from the process-wide environment configuration.
+        fn from_env() -> Self {
+            Self::new(rx_target_datagrams())
+        }
+
+        /// Reset the adaptive GRO ratio after an idle period.
+        fn reset_idle(&mut self) {
+            self.segs_per_msg_x8 = 8;
+        }
+
+        /// Number of `recvmmsg` message slots (`vlen`) to request on the next turn.
+        fn next_vlen(&self) -> usize {
+            match self.target_datagrams {
+                0 => MAX_PACKET_COUNT,
+                target => target
+                    .saturating_mul(8)
+                    .checked_div(self.segs_per_msg_x8.max(8))
+                    .unwrap_or(1)
+                    .clamp(1, MAX_PACKET_COUNT),
+            }
+        }
+
+        /// Update the observed segments-per-message ratio after a non-empty `recvmmsg` return.
+        ///
+        /// Updates only when the socket was under pressure (`messages == requested_vlen`) or when
+        /// GRO coalescing occurred (`datagrams > messages`), so isolated single-packet ACKs do
+        /// not erase an active GRO estimate.
+        fn observe(&mut self, requested_vlen: usize, messages: usize, datagrams: usize) {
+            if self.target_datagrams == 0 || messages == 0 || datagrams < messages {
+                return;
+            }
+            if messages < requested_vlen && datagrams == messages {
+                return;
+            }
+            let sample_x8 = datagrams.saturating_mul(8) / messages;
+            self.segs_per_msg_x8 =
+                ((self.segs_per_msg_x8.saturating_mul(3) + sample_x8 + 2) / 4).max(8);
+        }
+    }
 
     /// Cut the `received` bytes of one message into packets without copying them (#260, J1129).
     ///
@@ -947,6 +1029,8 @@ mod gro {
         /// Kernel receive timestamps (`SO_TIMESTAMPNS`, ns), one per output packet index of the
         /// last call; empty when the receive-side queue bound is off.
         pub(crate) rx_stamps: Vec<u64>,
+        /// Per-socket receive batch limit state (#260, J1402).
+        batch_state: RecvBatchState,
     }
 
     /// A fresh zeroed chunk: its start handle and its writable bytes.
@@ -976,6 +1060,7 @@ mod gro {
                 starts: to_slots(starts),
                 retired: VecDeque::new(),
                 rx_stamps: Vec::new(),
+                batch_state: RecvBatchState::from_env(),
             }
         }
     }
@@ -1063,6 +1148,7 @@ mod gro {
             self.retired.shrink_to_fit();
             self.rx_stamps.clear();
             self.rx_stamps.shrink_to_fit();
+            self.batch_state.reset_idle();
         }
     }
 
@@ -1125,15 +1211,19 @@ mod gro {
                     // Use a generic sockaddr storage here because this path serves both the IPv4
                     // and IPv6 UDP sockets. Using `SockaddrIn` corrupts IPv6 source addresses and
                     // can poison the peer runtime endpoint with an unspecified IPv4 address.
+                    let batch_limit = recv_many_bufs.batch_state.next_vlen();
                     let headers = &mut MultiHeaders::<SockaddrStorage>::preallocate(
-                        MAX_PACKET_COUNT,
+                        batch_limit,
                         Some(cmsg_space!(i32, libc::timespec)),
                     );
 
                     let mut io_slices: [[IoSliceMut; 1]; MAX_PACKET_COUNT] =
                         std::array::from_fn(|_| [IoSliceMut::new(&mut [])]);
 
-                    for (i, buf) in recv_many_bufs.gro_bufs.iter_mut().enumerate() {
+                    for (i, buf) in recv_many_bufs.gro_bufs[..batch_limit]
+                        .iter_mut()
+                        .enumerate()
+                    {
                         io_slices[i] = [IoSliceMut::new(&mut buf[..])];
                     }
 
@@ -1145,7 +1235,7 @@ mod gro {
                     let results = nix::sys::socket::recvmmsg(
                         fd,
                         headers,
-                        &mut io_slices[..MAX_PACKET_COUNT],
+                        &mut io_slices[..batch_limit],
                         MsgFlags::MSG_DONTWAIT,
                         None,
                     )?;
@@ -1206,6 +1296,7 @@ mod gro {
                         received.push((slot, result.bytes, source_addr, gro_size, rx_ns));
                     }
 
+                    let message_count = received.len();
                     for (slot, len, source_addr, gro_size, rx_ns) in received {
                         let bytes = recv_many_bufs.take_received(slot, len)?;
                         append_received_packets(bytes, gro_size, source_addr, packets)?;
@@ -1216,7 +1307,11 @@ mod gro {
                     }
                     // The pool's use count tells the idle release that the link is busy; these
                     // packets no longer come from the pool, so count them there (J1129).
-                    pool.count_taken(packets.len() - buffered);
+                    let datagram_count = packets.len() - buffered;
+                    recv_many_bufs
+                        .batch_state
+                        .observe(batch_limit, message_count, datagram_count);
+                    pool.count_taken(datagram_count);
 
                     Ok(())
                 })
@@ -1549,6 +1644,96 @@ mod gro {
                 &payload[..],
                 "datagram must retain same content"
             );
+        }
+
+        /// Missing and invalid overrides select t64. Tests may choose a target or disable it.
+        #[test]
+        fn recv_batch_target_defaults_to_64() {
+            assert_eq!(super::parse_rx_target_datagrams(None), 64);
+            assert_eq!(super::parse_rx_target_datagrams(Some("bad")), 64);
+            assert_eq!(super::parse_rx_target_datagrams(Some(" 32 ")), 32);
+            assert_eq!(super::parse_rx_target_datagrams(Some("0")), 0);
+
+            let mut full_batch = super::RecvBatchState::new(0);
+            full_batch.observe(super::MAX_PACKET_COUNT, 2, 64);
+            assert_eq!(full_batch.next_vlen(), super::MAX_PACKET_COUNT);
+        }
+
+        /// Adaptive `RecvBatchState` shrinks `vlen` under GRO bursts, ignores isolated single
+        /// packets, and expands back under non-GRO pressure or after idle reset.
+        #[test]
+        fn recv_batch_adaptive_vlen_tracks_gro_ratio() {
+            let mut state = super::RecvBatchState::new(super::parse_rx_target_datagrams(None));
+            assert_eq!(state.next_vlen(), 64);
+
+            // Sustained 32-segment GRO bursts shrink vlen toward 64 / 32 = 2.
+            for _ in 0..12 {
+                let vlen = state.next_vlen();
+                state.observe(vlen, vlen, vlen * 32);
+            }
+            assert_eq!(state.next_vlen(), 2);
+
+            // An isolated single-packet ACK below requested_vlen does not reset the GRO estimate.
+            state.observe(2, 1, 1);
+            assert_eq!(state.next_vlen(), 2);
+
+            // Sustained non-GRO pressure (messages == requested_vlen, 1 seg/msg) expands vlen back.
+            for _ in 0..20 {
+                let vlen = state.next_vlen();
+                state.observe(vlen, vlen, vlen);
+            }
+            assert!(
+                state.next_vlen() >= 32,
+                "expected vlen to recover under non-GRO pressure, got {}",
+                state.next_vlen()
+            );
+
+            // Idle reset restores the neutral 1.0 seg/msg prior.
+            state.reset_idle();
+            assert_eq!(state.next_vlen(), 64);
+        }
+
+        /// A bounded `recvmmsg` batch takes at most two non-GRO datagrams per turn and leaves the
+        /// rest in the kernel socket buffer with zero drops.
+        #[tokio::test]
+        async fn recv_batch_cap_leaves_remaining_datagrams_in_kernel_buffer() {
+            let mut receiver =
+                UdpSocket::bind((Ipv6Addr::LOCALHOST, 0).into(), SockOpt::default()).unwrap();
+            let recv_addr = receiver.local_addr().unwrap();
+            let sender = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+
+            for i in 0u8..5 {
+                sender.send_to(&[i; 32], recv_addr).unwrap();
+            }
+
+            let mut recv_pool = PacketBufPool::<4096>::new(8);
+            let mut recv_many_buf = crate::udp::socket::linux::gro::RecvManyBuf {
+                batch_state: super::RecvBatchState::new(2),
+                ..Default::default()
+            };
+
+            let mut received = Vec::new();
+            let mut calls = 0usize;
+            while received.len() < 5 {
+                let before = received.len();
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    receiver.recv_many_from(&mut recv_many_buf, &mut recv_pool, &mut received),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let got = received.len() - before;
+                assert!(
+                    (1..=2).contains(&got),
+                    "expected 1..=2 datagrams per capped recvmmsg turn, got {got}"
+                );
+                calls += 1;
+            }
+            assert!(calls >= 3, "5 datagrams with cap=2 requires >= 3 turns");
+            for (i, (pkt, _)) in received.iter().enumerate() {
+                assert_eq!(&pkt[..], &[i as u8; 32]);
+            }
         }
     }
 }
