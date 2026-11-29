@@ -36,11 +36,9 @@
 //!   `handle_outgoing_packet`, …), and the device calls it once before each batch it prepares
 //!   or completes under one peer lock, then uses the crate-internal per-packet functions, which
 //!   do not read the clock. A clock read per packet cost 2.5–4.6% of loaded throughput on the
-//!   perf VM (#260, J1111), in the section serialised by the peer lock. A stamp is therefore at
-//!   most one run's duration (microseconds) older than its event, on top of the one-tick
-//!   rounding. Debug builds check on every stamp that the clock was refreshed within the last
-//!   two ticks, so a call site that forgets the refresh fails the tests; in release it would
-//!   only make that peer's timers fire early, never late.
+//!   perf VM (#260, J1111), in the section serialised by the peer lock. The stamp represents
+//!   the batch's start, including when the scheduler suspends the task mid-batch. A wall-clock
+//!   age check here cannot distinguish that pause from a missing refresh (#662).
 //!
 //! A tunnel without a hook behaves exactly as before, so direct users of [`Tunn`] that call
 //! `update_timers` on their own schedule are unaffected.
@@ -115,21 +113,6 @@ pub(crate) struct Schedule {
 }
 
 impl Timers {
-    /// Debug builds only: panic if a hooked tunnel stamps an event while `TimeCurrent` is more
-    /// than two ticks old, which means the caller skipped [`Tunn::refresh_timer_clock`].
-    pub(super) fn debug_assert_event_clock_fresh(&self) {
-        #[cfg(debug_assertions)]
-        if self.schedule.hook.is_some() {
-            let elapsed = Instant::now()
-                .checked_duration_since(self.time_started)
-                .unwrap_or(Duration::ZERO);
-            assert!(
-                elapsed.saturating_sub(self[TimeCurrent]) <= TIMER_TICK * 2,
-                "a timer stamp without a fresh event clock: call Tunn::refresh_timer_clock first"
-            );
-        }
-    }
-
     /// Advance `TimeCurrent` to now, rounded down to the tick, before an event is stamped.
     ///
     /// Only a hooked tunnel runs this event clock (see the module docs). The result never moves
@@ -663,6 +646,20 @@ mod tests {
             packets > 10_000,
             "the scripts produced too little traffic: {packets}"
         );
+    }
+
+    /// A scheduler pause between sampling a batch's clock and stamping it cannot stop the device.
+    #[test]
+    fn an_event_stamp_keeps_its_batch_time_across_a_pause() {
+        let mut world = World::new(7, true, None);
+        let tunnel = &mut world.sides[0].tunnel;
+        MockClock::set_time(TIMER_TICK);
+        tunnel.refresh_timer_clock();
+
+        // Model the operating system scheduling another task after the refresh.
+        MockClock::advance(TIMER_TICK * 3);
+        tunnel.timer_tick(TimerName::TimeLastPacketSent);
+        assert_eq!(tunnel.timers[TimerName::TimeLastPacketSent], TIMER_TICK);
     }
 
     /// An idle tunnel with nothing due is not visited at all between its deadlines.
