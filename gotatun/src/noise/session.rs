@@ -384,9 +384,14 @@ impl Session {
         let plaintext_len = packet.len();
         let len = WgData::OVERHEAD + plaintext_len;
 
-        let mut buf = if packet.buf_mut().capacity() >= len {
-            // TUN segmentation can reserve independent space in each backing allocation.
-            // Resize initializes the new bytes, and the payload move leaves the tag at zero.
+        let mut buf = if packet.claim_headroom_and_extend_tail(WgDataHeader::LEN, WgData::TAG_LEN) {
+            // Producers such as Linux TUN reads and TSO segmentation reserve `WgDataHeader::LEN`
+            // bytes ahead of the IP packet and tailroom for padding + tag, so encapsulation
+            // writes the header and tag in place with zero payload movement.
+            packet
+        } else if packet.buf_mut().capacity() >= len {
+            // Fallback when the caller did not reserve leading headroom: resize initializes the
+            // new bytes, and the payload move leaves the tag at zero.
             packet.buf_mut().resize(len, 0);
             packet
                 .buf_mut()
@@ -529,6 +534,38 @@ mod tests {
         assert_eq!(packet.encrypted_encapsulated_packet(), &plaintext);
         assert_eq!(packet.header.counter.get(), 7);
         assert_eq!(packet.tag(), &[0; WgData::TAG_LEN]);
+    }
+
+    /// Reclaim reserved `WgDataHeader::LEN` headroom without shifting the payload bytes.
+    #[test]
+    fn prepare_transport_claims_headroom_without_moving_payload() {
+        let plaintext = [0x42; 96];
+        let mut bytes =
+            BytesMut::with_capacity(WgDataHeader::LEN + plaintext.len() + WgData::TAG_LEN);
+        bytes.extend_from_slice(&[0u8; WgDataHeader::LEN]);
+        bytes.extend_from_slice(&plaintext);
+        let payload_ptr = bytes[WgDataHeader::LEN..].as_ptr();
+
+        let table: IndexTable = IndexTable::from_os_rng();
+        let receiving_index = table.new_index();
+        let receiver_index = receiving_index.value();
+        let receiver = Arc::new(Session::new(receiving_index, 0, [7u8; 32], [9u8; 32]));
+        let sender = Session::new(table.new_index(), receiver_index, [9u8; 32], [7u8; 32]);
+
+        let packet = Packet::from_bytes_with_headroom(bytes, WgDataHeader::LEN);
+        let mut prepared = sender.prepare_packet_data_with_counter(packet, 11);
+        assert_eq!(
+            prepared.encrypted_encapsulated_packet().as_ptr(),
+            payload_ptr,
+            "payload must remain in place when headroom is reserved"
+        );
+        assert_eq!(prepared.encrypted_encapsulated_packet(), &plaintext);
+        assert_eq!(prepared.header.counter.get(), 11);
+        assert_eq!(prepared.tag(), &[0; WgData::TAG_LEN]);
+
+        let encrypted = sender.encrypt_packet_data(prepared);
+        let decrypted = receiver.receive_packet_data(encrypted).unwrap();
+        assert_eq!(decrypted.as_bytes(), &plaintext);
     }
 
     /// Craft a (cryptographically invalid) `WgData` packet with a chosen receiver index and
