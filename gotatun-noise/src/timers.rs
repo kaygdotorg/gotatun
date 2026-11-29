@@ -242,8 +242,8 @@ impl IndexMut<TimerName> for Timers {
 }
 
 impl<R: Rng + Send> Tunn<R> {
+    /// Stamp a timer with the event clock sampled at the start of this batch or timer visit.
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
-        self.timers.debug_assert_event_clock_fresh();
         let time = self.timers[TimeCurrent];
         let before = self.timers[timer_name];
 
