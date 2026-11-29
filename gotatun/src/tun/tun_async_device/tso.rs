@@ -12,9 +12,9 @@
 //! Linux TUN TSO metadata validation and TCP segment reconstruction.
 
 use crate::packet::{
-    Ip, IpNextProtocol, Ipv4, Ipv4Header, Ipv4VersionIhl, Ipv6, Ipv6Header, Packet, PseudoHeaderV4,
-    PseudoHeaderV6, Tcp, TcpHeader, Udp, UdpHeader, WgData, checksum_ipv4_with_skip,
-    checksum_tcp_with_skip, checksum_udp_with_skip,
+    Ip, IpNextProtocol, Ipv4, Ipv4Header, Ipv4VersionIhl, Ipv6, Ipv6Header, Packet, PacketBufPool,
+    PseudoHeaderV4, PseudoHeaderV6, Tcp, TcpHeader, Udp, UdpHeader, WgData, WgDataHeader,
+    checksum_ipv4_with_skip, checksum_tcp_with_skip, checksum_udp_with_skip,
 };
 use crate::tun::tun_async_device::virtio::VirtioNetHeader;
 use bytes::BytesMut;
@@ -25,16 +25,85 @@ use std::mem::offset_of;
 use std::{io, os::fd::AsRawFd};
 use zerocopy::{FromBytes, IntoBytes};
 
-/// Space beyond a TCP segment's IP length for up to 15 padding bytes and the wire envelope.
-const TCP_SEGMENT_TAILROOM: usize = 15 + WgData::OVERHEAD;
+/// Leading bytes reserved ahead of each segmented IP packet for [`WgDataHeader`].
+const TCP_SEGMENT_HEADROOM: usize = WgDataHeader::LEN;
 
-/// Split off one TCP segment with spare writable bytes before the next segment starts.
+/// Space beyond a segment's IP length for up to 15 padding bytes and the Poly1305 tag.
 ///
-/// The allocation reserves this space once per segment. The bytes stay outside the IP length
-/// until transport preparation initializes them.
+/// Because [`TCP_SEGMENT_HEADROOM`] already reserves [`WgDataHeader::LEN`] before the IP packet,
+/// the tail only needs room for WireGuard 16-byte padding plus [`WgData::TAG_LEN`].
+const TCP_SEGMENT_TAILROOM: usize = 15 + WgData::TAG_LEN;
+
+/// Backing bytes for the unsegmented payload of a TSO or UDP-L4 superpacket.
+///
+/// Live Linux TUN reads borrow the device's reusable `read_buf` directly under its mutex guard,
+/// avoiding a 64 KiB intermediate allocation and `memcpy` into a pooled `Packet`. Callers that
+/// already own a `Packet<[u8]>` (such as unit tests) use the `Owned` variant.
+pub enum SegmentSource<'a> {
+    /// Owned payload bytes split from a `Packet<[u8]>`.
+    Owned {
+        bytes: BytesMut,
+        offset: usize,
+        end: usize,
+    },
+    /// Borrowed payload bytes held directly inside the TUN device's `read_buf`.
+    Borrowed {
+        guard: tokio::sync::MutexGuard<'a, BytesMut>,
+        offset: usize,
+        end: usize,
+    },
+}
+
+impl SegmentSource<'_> {
+    /// Return the next payload slice of at most `max_len` bytes and whether it is the last slice.
+    fn take_chunk(&mut self, max_len: usize) -> Option<(&[u8], bool)> {
+        match self {
+            Self::Owned { bytes, offset, end } => {
+                if *offset >= *end {
+                    return None;
+                }
+                let start = *offset;
+                let len = (*end - start).min(max_len);
+                *offset = start + len;
+                Some((&bytes[start..start + len], *offset >= *end))
+            }
+            Self::Borrowed { guard, offset, end } => {
+                if *offset >= *end {
+                    return None;
+                }
+                let start = *offset;
+                let len = (*end - start).min(max_len);
+                *offset = start + len;
+                Some((&guard[start..start + len], *offset >= *end))
+            }
+        }
+    }
+}
+
+/// Copy one non-TSO IP packet into a pooled buffer with [`WgDataHeader::LEN`] leading headroom
+/// and enough tailroom for WireGuard padding and tag so encapsulation needs no `memmove`.
+pub(super) fn copy_ip_with_headroom(ip_bytes: &[u8], pool: &mut PacketBufPool) -> Packet<[u8]> {
+    let mut packet = pool.get();
+    let buf = packet.buf_mut();
+    buf.clear();
+    let needed = TCP_SEGMENT_HEADROOM + ip_bytes.len() + TCP_SEGMENT_TAILROOM;
+    if buf.capacity() < needed {
+        buf.reserve(needed);
+    }
+    buf.extend_from_slice(&[0u8; TCP_SEGMENT_HEADROOM]);
+    buf.extend_from_slice(ip_bytes);
+    packet.set_headroom(TCP_SEGMENT_HEADROOM);
+    packet
+}
+
+/// Split off one segment with [`TCP_SEGMENT_HEADROOM`] leading bytes and
+/// [`TCP_SEGMENT_TAILROOM`] trailing capacity before the next segment starts.
+///
+/// The allocation reserves this space once per segment so WireGuard padding and encapsulation
+/// happen in place without `memmove` or reallocation.
 fn take_tcp_segment(buf: &mut BytesMut) -> Packet {
     let rest = buf.split_off(buf.len() + TCP_SEGMENT_TAILROOM);
-    Packet::from_bytes(std::mem::replace(buf, rest))
+    Packet::from_bytes_with_headroom(std::mem::replace(buf, rest), TCP_SEGMENT_HEADROOM)
 }
 
 /// Enable TCP offloading on the given tun device
@@ -77,7 +146,10 @@ fn set_tun_offloads(tun: &impl AsRawFd, offload_flags: u32) -> io::Result<()> {
      [new_tso_iter_ipv4] [Ipv4] [Ipv4Header] [CoalescedIpv4];
      [new_tso_iter_ipv6] [Ipv6] [Ipv6Header] [CoalescedIpv6];
  )]
-pub fn new_tso_iter_ipvx(ipvx_packet: Packet<IpvX>, gso_size: usize) -> io::Result<TsoIter> {
+pub fn new_tso_iter_ipvx(
+    ipvx_packet: Packet<IpvX>,
+    gso_size: usize,
+) -> io::Result<TsoIter<'static>> {
     match ipvx_packet.header.next_protocol() {
         IpNextProtocol::Tcp => {
             let mut tcp_packet = ipvx_packet
@@ -105,7 +177,7 @@ pub fn new_tso_iter_ipvx(ipvx_packet: Packet<IpvX>, gso_size: usize) -> io::Resu
                 // Split the giant packet into IP/TCP header and giant payload. The payload
                 // will be segmented, and the header will be prepended to each segment.
                 let headers = packet.buf_mut().split_to(header_len);
-                let payload = packet;
+                let payload_bytes = packet.buf_mut().split();
                 let mut headers = Packet::from_bytes(headers);
 
                 // Update IP header length field
@@ -120,20 +192,23 @@ pub fn new_tso_iter_ipvx(ipvx_packet: Packet<IpvX>, gso_size: usize) -> io::Resu
 
                 let segment_payload_len = gso_size;
                 let segment_count = payload_len.div_ceil(segment_payload_len);
-                let capacity = (header_len + TCP_SEGMENT_TAILROOM)
+                let capacity = (TCP_SEGMENT_HEADROOM + header_len + TCP_SEGMENT_TAILROOM)
                     .checked_mul(segment_count)
                     .and_then(|headers_len| headers_len.checked_add(payload_len))
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "TSO packet size overflow")
                     })?;
 
-                // TODO: segmentation should not block the next tun.read
+                let payload_end = payload_bytes.len();
                 return Ok(TsoIter::CoalescedIpvX {
-                    // TODO: consider using a pool
                     buf: BytesMut::with_capacity(capacity),
                     segment_payload_len,
                     headers,
-                    payload,
+                    payload: SegmentSource::Owned {
+                        bytes: payload_bytes,
+                        offset: 0,
+                        end: payload_end,
+                    },
                     i: 0,
                 });
             }
@@ -150,8 +225,385 @@ pub fn new_tso_iter_ipvx(ipvx_packet: Packet<IpvX>, gso_size: usize) -> io::Resu
     }
 }
 
+/// Parse one TUN read directly from `read_buf` and return its ordered IP packet segments.
+///
+/// For multi-segment TSO and UDP-L4 frames, the returned iterator borrows the payload directly
+/// from `read_buf` instead of copying the 64 KiB superpacket into a pooled buffer first. Every
+/// emitted packet reserves [`WgDataHeader::LEN`] leading headroom and trailing room for padding
+/// and the Poly1305 tag so WireGuard encapsulation avoids `memmove`.
+pub(super) fn new_tso_iter_from_vnet_read<'a>(
+    read_buf: tokio::sync::MutexGuard<'a, BytesMut>,
+    len: usize,
+    pool: &mut PacketBufPool,
+) -> io::Result<TsoIter<'a>> {
+    let frame_bytes = &read_buf[..len];
+    if frame_bytes.len() < VirtioNetHeader::LEN {
+        return Err(invalid_vnet("truncated virtio network header"));
+    }
+
+    let header = *VirtioNetHeader::ref_from_bytes(&frame_bytes[..VirtioNetHeader::LEN])
+        .map_err(|_| invalid_vnet("malformed virtio network header"))?;
+    let flags = header.flags;
+    let raw_gso_type = header.gso_type.bits();
+    let gso_type = raw_gso_type & !0x80;
+    let gso_size = usize::from(header.gso_size);
+    let header_len = usize::from(header.hdr_len);
+    let csum_start = usize::from(header.csum_start);
+    let csum_offset = usize::from(header.csum_offset);
+
+    if !flags.reserved_bits_are_zero() || flags.rsc_info() {
+        return Err(invalid_vnet("unsupported virtio network header flags"));
+    }
+    if flags.needs_csum() && flags.data_valid() {
+        return Err(invalid_vnet("conflicting virtio checksum flags"));
+    }
+
+    let ip_bytes = &frame_bytes[VirtioNetHeader::LEN..];
+    match gso_type {
+        0 => {
+            if raw_gso_type & 0x80 != 0 || gso_size != 0 {
+                return Err(invalid_vnet("invalid metadata for a non-GSO packet"));
+            }
+            let packet = copy_ip_with_headroom(ip_bytes, pool);
+            drop(read_buf);
+            let packet = if flags.needs_csum() {
+                complete_partial_checksum(packet, csum_start, csum_offset)?
+            } else {
+                packet
+                    .try_into_ip()
+                    .map_err(|e| invalid_vnet_owned(e.to_string()))?
+            };
+            Ok(TsoIter::SinglePacket {
+                packet: Some(packet),
+            })
+        }
+        1 => {
+            if gso_size == 0 {
+                return Err(invalid_vnet("TCPv4 GSO size must be nonzero"));
+            }
+            let (ip_header, ip_header_len, total_len) = ipv4_header_and_lengths(ip_bytes)?;
+            if ip_header.fragment_offset() != 0 || ip_header.more_fragments() {
+                return Err(invalid_vnet("TCPv4 GSO metadata on a fragmented packet"));
+            }
+            if ip_header.next_protocol() != IpNextProtocol::Tcp {
+                return Err(invalid_vnet("TCPv4 GSO metadata on a non-TCP packet"));
+            }
+            if flags.needs_csum()
+                && (csum_start != ip_header_len || csum_offset != offset_of!(TcpHeader, checksum))
+            {
+                return Err(invalid_vnet("invalid TCPv4 checksum metadata"));
+            }
+            let tcp_bytes = &ip_bytes[ip_header_len..total_len];
+            let tcp = Tcp::<[u8]>::ref_from_bytes(tcp_bytes)
+                .map_err(|_| invalid_vnet("truncated TCPv4 packet"))?;
+            let tcp_header_len = usize::from(tcp.header.data_offset()) * 4;
+            if tcp_header_len < TcpHeader::LEN || tcp_header_len > tcp_bytes.len() {
+                return Err(invalid_vnet("invalid TCPv4 data offset"));
+            }
+            if tcp.options().is_none() || tcp.payload().is_none() {
+                return Err(invalid_vnet("invalid TCPv4 options or payload"));
+            }
+            let expected_header_len = ip_header_len + tcp_header_len;
+            if header_len != expected_header_len {
+                return Err(invalid_vnet("invalid TCPv4 header length"));
+            }
+            let payload_len = tcp_bytes.len() - tcp_header_len;
+
+            if ip_header_len > Ipv4Header::LEN {
+                if payload_len <= gso_size {
+                    let mut buf = BytesMut::with_capacity(
+                        TCP_SEGMENT_HEADROOM
+                            + expected_header_len
+                            + payload_len
+                            + TCP_SEGMENT_TAILROOM,
+                    );
+                    let packet = build_ipv4_tcp_segment(
+                        &mut buf,
+                        &ip_bytes[..expected_header_len],
+                        ip_header_len,
+                        &ip_bytes[expected_header_len..total_len],
+                        0,
+                        gso_size,
+                        true,
+                    );
+                    drop(read_buf);
+                    return Ok(TsoIter::SinglePacket {
+                        packet: Some(packet),
+                    });
+                }
+                let headers = Packet::from_bytes(BytesMut::from(&ip_bytes[..expected_header_len]));
+                let segment_count = payload_len.div_ceil(gso_size);
+                let capacity = (TCP_SEGMENT_HEADROOM + expected_header_len + TCP_SEGMENT_TAILROOM)
+                    .checked_mul(segment_count)
+                    .and_then(|headers_len| headers_len.checked_add(payload_len))
+                    .ok_or_else(|| invalid_vnet("TCPv4 TSO packet size overflow"))?;
+                pool.count_taken(segment_count);
+                return Ok(TsoIter::CoalescedIpv4WithOptions {
+                    buf: BytesMut::with_capacity(capacity),
+                    i: 0,
+                    segment_payload_len: gso_size,
+                    headers,
+                    ip_header_len,
+                    payload: SegmentSource::Borrowed {
+                        guard: read_buf,
+                        offset: VirtioNetHeader::LEN + expected_header_len,
+                        end: VirtioNetHeader::LEN + total_len,
+                    },
+                });
+            }
+
+            if payload_len <= gso_size {
+                let packet = copy_ip_with_headroom(&ip_bytes[..total_len], pool);
+                drop(read_buf);
+                let ip = packet
+                    .try_into_ipvx()
+                    .map_err(|e| invalid_vnet_owned(e.to_string()))?;
+                let Either::Left(ip) = ip else {
+                    return Err(invalid_vnet("TCPv4 GSO metadata on a non-IPv4 packet"));
+                };
+                let mut tcp = ip
+                    .try_into_tcp()
+                    .map_err(|e| invalid_vnet_owned(e.to_string()))?;
+                tcp.update_tcp_checksum();
+                return Ok(TsoIter::SinglePacket {
+                    packet: Some(tcp.into()),
+                });
+            }
+
+            let mut headers = Packet::from_bytes(BytesMut::from(&ip_bytes[..expected_header_len]));
+            Ipv4::<Tcp>::mut_from_bytes(headers.as_mut_bytes())
+                .expect("`headers` contains Ip/Tcp headers")
+                .try_update_ip_len()
+                .expect("IP packet is not too large");
+            let headers = Packet::<Ipv4>::try_from(headers)
+                .and_then(|headers| headers.try_into_tcp())
+                .expect("We're copying valid IP/TCP headers");
+
+            let segment_count = payload_len.div_ceil(gso_size);
+            let capacity = (TCP_SEGMENT_HEADROOM + expected_header_len + TCP_SEGMENT_TAILROOM)
+                .checked_mul(segment_count)
+                .and_then(|headers_len| headers_len.checked_add(payload_len))
+                .ok_or_else(|| invalid_vnet("TSO packet size overflow"))?;
+            pool.count_taken(segment_count);
+            Ok(TsoIter::CoalescedIpv4 {
+                buf: BytesMut::with_capacity(capacity),
+                segment_payload_len: gso_size,
+                headers,
+                payload: SegmentSource::Borrowed {
+                    guard: read_buf,
+                    offset: VirtioNetHeader::LEN + expected_header_len,
+                    end: VirtioNetHeader::LEN + total_len,
+                },
+                i: 0,
+            })
+        }
+        4 => {
+            if gso_size == 0 {
+                return Err(invalid_vnet("TCPv6 GSO size must be nonzero"));
+            }
+            if flags.needs_csum() && (csum_start != Ipv6Header::LEN || csum_offset != 16) {
+                return Err(invalid_vnet("invalid TCPv6 checksum metadata"));
+            }
+            let ip_hdr_bytes = ip_bytes
+                .get(..Ipv6Header::LEN)
+                .ok_or_else(|| invalid_vnet("truncated TCPv6 header"))?;
+            let ip_header = Ipv6Header::ref_from_bytes(ip_hdr_bytes)
+                .map_err(|_| invalid_vnet("malformed TCPv6 header"))?;
+            if ip_header.version() != 6 {
+                return Err(invalid_vnet("TCPv6 GSO metadata on a non-IPv6 packet"));
+            }
+            if ip_header.next_header != IpNextProtocol::Tcp {
+                return Err(invalid_vnet("TCPv6 GSO metadata on a non-TCP packet"));
+            }
+            let total_len = Ipv6Header::LEN + usize::from(ip_header.payload_length.get());
+            if total_len > ip_bytes.len() || total_len < Ipv6Header::LEN + TcpHeader::LEN {
+                return Err(invalid_vnet("invalid TCPv6 payload length"));
+            }
+            let tcp_bytes = &ip_bytes[Ipv6Header::LEN..total_len];
+            let tcp = Tcp::<[u8]>::ref_from_bytes(tcp_bytes)
+                .map_err(|_| invalid_vnet("truncated TCPv6 packet"))?;
+            let tcp_header_len = usize::from(tcp.header.data_offset()) * 4;
+            if tcp_header_len < TcpHeader::LEN || tcp_header_len > tcp_bytes.len() {
+                return Err(invalid_vnet("invalid TCPv6 data offset"));
+            }
+            if tcp.options().is_none() || tcp.payload().is_none() {
+                return Err(invalid_vnet("invalid TCPv6 options or payload"));
+            }
+            let expected_header_len = Ipv6Header::LEN + tcp_header_len;
+            if header_len != expected_header_len {
+                return Err(invalid_vnet("invalid TCPv6 header length"));
+            }
+            let payload_len = tcp_bytes.len() - tcp_header_len;
+
+            if payload_len <= gso_size {
+                let packet = copy_ip_with_headroom(&ip_bytes[..total_len], pool);
+                drop(read_buf);
+                let ip = packet
+                    .try_into_ipvx()
+                    .map_err(|e| invalid_vnet_owned(e.to_string()))?;
+                let Either::Right(ip) = ip else {
+                    return Err(invalid_vnet("TCPv6 GSO metadata on a non-IPv6 packet"));
+                };
+                let mut tcp = ip
+                    .try_into_tcp()
+                    .map_err(|e| invalid_vnet_owned(e.to_string()))?;
+                tcp.update_tcp_checksum();
+                return Ok(TsoIter::SinglePacket {
+                    packet: Some(tcp.into()),
+                });
+            }
+
+            let mut headers = Packet::from_bytes(BytesMut::from(&ip_bytes[..expected_header_len]));
+            Ipv6::<Tcp>::mut_from_bytes(headers.as_mut_bytes())
+                .expect("`headers` contains Ip/Tcp headers")
+                .try_update_ip_len()
+                .expect("IP packet is not too large");
+            let headers = Packet::<Ipv6>::try_from(headers)
+                .and_then(|headers| headers.try_into_tcp())
+                .expect("We're copying valid IP/TCP headers");
+
+            let segment_count = payload_len.div_ceil(gso_size);
+            let capacity = (TCP_SEGMENT_HEADROOM + expected_header_len + TCP_SEGMENT_TAILROOM)
+                .checked_mul(segment_count)
+                .and_then(|headers_len| headers_len.checked_add(payload_len))
+                .ok_or_else(|| invalid_vnet("TSO packet size overflow"))?;
+            pool.count_taken(segment_count);
+            Ok(TsoIter::CoalescedIpv6 {
+                buf: BytesMut::with_capacity(capacity),
+                segment_payload_len: gso_size,
+                headers,
+                payload: SegmentSource::Borrowed {
+                    guard: read_buf,
+                    offset: VirtioNetHeader::LEN + expected_header_len,
+                    end: VirtioNetHeader::LEN + total_len,
+                },
+                i: 0,
+            })
+        }
+        5 => {
+            if raw_gso_type & 0x80 != 0 {
+                return Err(invalid_vnet("UDP-L4 GSO cannot set the TCP ECN flag"));
+            }
+            if gso_size == 0 {
+                return Err(invalid_vnet("UDP-L4 GSO size must be nonzero"));
+            }
+            let (ip_header_len, total_len, ip_version) = match ip_bytes.first().map(|b| b >> 4) {
+                Some(4) => {
+                    let (ip_header, ip_header_len, total_len) = ipv4_header_and_lengths(ip_bytes)?;
+                    if ip_header.fragment_offset() != 0 || ip_header.more_fragments() {
+                        return Err(invalid_vnet(
+                            "UDP-L4 GSO metadata on a fragmented IPv4 packet",
+                        ));
+                    }
+                    if ip_header.next_protocol() != IpNextProtocol::Udp {
+                        return Err(invalid_vnet("UDP-L4 GSO metadata on a non-UDP IPv4 packet"));
+                    }
+                    let udp_bytes = &ip_bytes[ip_header_len..total_len];
+                    let udp = Udp::<[u8]>::ref_from_bytes(udp_bytes)
+                        .map_err(|_| invalid_vnet("truncated UDP-L4 IPv4 packet"))?;
+                    let udp_len = usize::from(udp.header.length.get());
+                    if udp_len != 0 && udp_len != udp_bytes.len() {
+                        return Err(invalid_vnet("invalid UDP-L4 IPv4 length"));
+                    }
+                    if flags.needs_csum()
+                        && (csum_start != ip_header_len
+                            || csum_offset != offset_of!(UdpHeader, checksum))
+                    {
+                        return Err(invalid_vnet("invalid UDP-L4 IPv4 checksum metadata"));
+                    }
+                    let checksum_udp = flags.needs_csum() || udp.header.checksum.get() != 0;
+                    (
+                        ip_header_len,
+                        total_len,
+                        UdpGsoIpVersion::Ipv4 {
+                            ip_header_len,
+                            checksum_udp,
+                        },
+                    )
+                }
+                Some(6) => {
+                    let ip_hdr_bytes = ip_bytes
+                        .get(..Ipv6Header::LEN)
+                        .ok_or_else(|| invalid_vnet("truncated UDP-L4 IPv6 header"))?;
+                    let ip_header = Ipv6Header::ref_from_bytes(ip_hdr_bytes)
+                        .map_err(|_| invalid_vnet("malformed UDP-L4 IPv6 header"))?;
+                    if ip_header.version() != 6 {
+                        return Err(invalid_vnet("UDP-L4 metadata on a non-IPv6 packet"));
+                    }
+                    if ip_header.next_header != IpNextProtocol::Udp {
+                        return Err(invalid_vnet(
+                            "UDP-L4 GSO with IPv6 extension headers is unsupported",
+                        ));
+                    }
+                    let total_len = Ipv6Header::LEN + usize::from(ip_header.payload_length.get());
+                    if total_len > ip_bytes.len() || total_len < Ipv6Header::LEN + UdpHeader::LEN {
+                        return Err(invalid_vnet("invalid UDP-L4 IPv6 payload length"));
+                    }
+                    let udp_bytes = &ip_bytes[Ipv6Header::LEN..total_len];
+                    let udp = Udp::<[u8]>::ref_from_bytes(udp_bytes)
+                        .map_err(|_| invalid_vnet("truncated UDP-L4 IPv6 packet"))?;
+                    let udp_len = usize::from(udp.header.length.get());
+                    if udp_len != 0 && udp_len != udp_bytes.len() {
+                        return Err(invalid_vnet("invalid UDP-L4 IPv6 length"));
+                    }
+                    if flags.needs_csum()
+                        && (csum_start != Ipv6Header::LEN
+                            || csum_offset != offset_of!(UdpHeader, checksum))
+                    {
+                        return Err(invalid_vnet("invalid UDP-L4 IPv6 checksum metadata"));
+                    }
+                    (Ipv6Header::LEN, total_len, UdpGsoIpVersion::Ipv6)
+                }
+                _ => return Err(invalid_vnet("UDP-L4 GSO metadata on a non-IP packet")),
+            };
+
+            let expected_header_len = ip_header_len + UdpHeader::LEN;
+            if header_len != expected_header_len {
+                return Err(invalid_vnet("invalid UDP-L4 GSO header length"));
+            }
+            let payload_len = total_len - expected_header_len;
+            if payload_len <= gso_size {
+                let mut buf = BytesMut::with_capacity(
+                    TCP_SEGMENT_HEADROOM + expected_header_len + payload_len + TCP_SEGMENT_TAILROOM,
+                );
+                let packet = build_udp_gso_segment(
+                    &mut buf,
+                    &ip_bytes[..expected_header_len],
+                    &ip_bytes[expected_header_len..total_len],
+                    0,
+                    ip_version,
+                );
+                drop(read_buf);
+                return Ok(single_packet(packet));
+            }
+
+            let headers = Packet::from_bytes(BytesMut::from(&ip_bytes[..expected_header_len]));
+            let segment_count = payload_len.div_ceil(gso_size);
+            let capacity = (TCP_SEGMENT_HEADROOM + expected_header_len + TCP_SEGMENT_TAILROOM)
+                .checked_mul(segment_count)
+                .and_then(|headers_len| headers_len.checked_add(payload_len))
+                .ok_or_else(|| invalid_vnet("UDP-L4 GSO packet size overflow"))?;
+            pool.count_taken(segment_count);
+            Ok(TsoIter::CoalescedUdp {
+                buf: BytesMut::with_capacity(capacity),
+                i: 0,
+                segment_payload_len: gso_size,
+                headers,
+                payload: SegmentSource::Borrowed {
+                    guard: read_buf,
+                    offset: VirtioNetHeader::LEN + expected_header_len,
+                    end: VirtioNetHeader::LEN + total_len,
+                },
+                ip_version,
+            })
+        }
+        _ => Err(invalid_vnet("unsupported TUN GSO type")),
+    }
+}
+
 /// Parse one TUN frame with a virtio header and return its original IP packet boundaries.
-pub(super) fn new_tso_iter_from_vnet(mut frame: Packet<[u8]>) -> io::Result<TsoIter> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn new_tso_iter_from_vnet(mut frame: Packet<[u8]>) -> io::Result<TsoIter<'static>> {
     if frame.len() < VirtioNetHeader::LEN {
         return Err(invalid_vnet("truncated virtio network header"));
     }
@@ -292,6 +744,7 @@ pub(super) enum UdpGsoIpVersion {
 /// Validate a UDP-L4 virtio frame and return its ordered software segments.
 ///
 /// IPv6 extension headers are rejected until their UDP offset can be parsed safely.
+#[cfg_attr(not(test), allow(dead_code))]
 fn new_uso_iter_from_vnet(
     packet: Packet<[u8]>,
     header_len: usize,
@@ -299,7 +752,7 @@ fn new_uso_iter_from_vnet(
     needs_csum: bool,
     csum_start: usize,
     csum_offset: usize,
-) -> io::Result<TsoIter> {
+) -> io::Result<TsoIter<'static>> {
     if gso_size == 0 {
         return Err(invalid_vnet("UDP-L4 GSO size must be nonzero"));
     }
@@ -328,6 +781,7 @@ fn new_uso_iter_from_vnet(
 /// Validate IPv4 UDP-L4 metadata and prepare the ordered output segments.
 ///
 /// A zero UDP checksum stays zero unless the virtio header requests checksum completion.
+#[cfg_attr(not(test), allow(dead_code))]
 fn new_uso_iter_ipv4(
     packet: Packet<[u8]>,
     header_len: usize,
@@ -335,7 +789,7 @@ fn new_uso_iter_ipv4(
     needs_csum: bool,
     csum_start: usize,
     csum_offset: usize,
-) -> io::Result<TsoIter> {
+) -> io::Result<TsoIter<'static>> {
     let (ip_header, ip_header_len, total_len) = ipv4_header_and_lengths(packet.as_ref())?;
     if ip_header.fragment_offset() != 0 || ip_header.more_fragments() {
         return Err(invalid_vnet(
@@ -375,6 +829,7 @@ fn new_uso_iter_ipv4(
 /// Validate IPv6 UDP-L4 metadata and prepare the ordered output segments.
 ///
 /// The current parser accepts a direct UDP next-header and rejects extension headers.
+#[cfg_attr(not(test), allow(dead_code))]
 fn new_uso_iter_ipv6(
     packet: Packet<[u8]>,
     header_len: usize,
@@ -382,7 +837,7 @@ fn new_uso_iter_ipv6(
     needs_csum: bool,
     csum_start: usize,
     csum_offset: usize,
-) -> io::Result<TsoIter> {
+) -> io::Result<TsoIter<'static>> {
     let ip_bytes = packet
         .as_ref()
         .get(..Ipv6Header::LEN)
@@ -426,6 +881,7 @@ fn new_uso_iter_ipv6(
 }
 
 /// Split a validated UDP superframe while reusing one output buffer for every segment.
+#[cfg_attr(not(test), allow(dead_code))]
 fn new_udp_gso_iter(
     mut packet: Packet<[u8]>,
     ip_header_len: usize,
@@ -433,7 +889,7 @@ fn new_udp_gso_iter(
     header_len: usize,
     gso_size: usize,
     ip_version: UdpGsoIpVersion,
-) -> io::Result<TsoIter> {
+) -> io::Result<TsoIter<'static>> {
     let expected_header_len = ip_header_len + UdpHeader::LEN;
     if header_len != expected_header_len {
         return Err(invalid_vnet("invalid UDP-L4 GSO header length"));
@@ -441,23 +897,37 @@ fn new_udp_gso_iter(
 
     packet.truncate(total_len);
     let headers = Packet::from_bytes(packet.buf_mut().split_to(expected_header_len));
-    let payload = packet;
-    if payload.len() <= gso_size {
-        let mut buf = BytesMut::with_capacity(expected_header_len + payload.len());
-        let packet =
-            build_udp_gso_segment(&mut buf, headers.as_ref(), payload.as_ref(), 0, ip_version);
+    let payload_bytes = packet.buf_mut().split();
+    let payload_len = payload_bytes.len();
+    if payload_len <= gso_size {
+        let mut buf = BytesMut::with_capacity(
+            TCP_SEGMENT_HEADROOM + expected_header_len + payload_len + TCP_SEGMENT_TAILROOM,
+        );
+        let packet = build_udp_gso_segment(
+            &mut buf,
+            headers.as_ref(),
+            payload_bytes.as_ref(),
+            0,
+            ip_version,
+        );
         return Ok(single_packet(packet));
     }
 
-    let capacity = expected_header_len
-        .checked_add(gso_size)
+    let segment_count = payload_len.div_ceil(gso_size);
+    let capacity = (TCP_SEGMENT_HEADROOM + expected_header_len + TCP_SEGMENT_TAILROOM)
+        .checked_mul(segment_count)
+        .and_then(|headers_len| headers_len.checked_add(payload_len))
         .ok_or_else(|| invalid_vnet("UDP-L4 GSO packet size overflow"))?;
     Ok(TsoIter::CoalescedUdp {
         buf: BytesMut::with_capacity(capacity),
         i: 0,
         segment_payload_len: gso_size,
         headers,
-        payload,
+        payload: SegmentSource::Owned {
+            bytes: payload_bytes,
+            offset: 0,
+            end: payload_len,
+        },
         ip_version,
     })
 }
@@ -496,20 +966,22 @@ fn build_ipv4_udp_segment(
     checksum_udp: bool,
 ) -> Packet<Ip> {
     buf.clear();
+    buf.extend_from_slice(&[0u8; TCP_SEGMENT_HEADROOM]);
     buf.extend_from_slice(headers);
     buf.extend_from_slice(payload);
 
-    let total_len = u16::try_from(buf.len()).expect("a UDP-L4 IPv4 segment fits in the input");
+    let seg = &mut buf[TCP_SEGMENT_HEADROOM..];
+    let total_len = u16::try_from(seg.len()).expect("a UDP-L4 IPv4 segment fits in the input");
     let total_len_offset = offset_of!(Ipv4Header, total_len);
-    buf[total_len_offset..total_len_offset + 2].copy_from_slice(&total_len.to_be_bytes());
+    seg[total_len_offset..total_len_offset + 2].copy_from_slice(&total_len.to_be_bytes());
 
     let identification_offset = offset_of!(Ipv4Header, identification);
     let identification = u16::from_be_bytes(
-        buf[identification_offset..identification_offset + 2]
+        seg[identification_offset..identification_offset + 2]
             .try_into()
             .expect("fixed IPv4 identification field"),
     );
-    buf[identification_offset..identification_offset + 2].copy_from_slice(
+    seg[identification_offset..identification_offset + 2].copy_from_slice(
         &identification
             .wrapping_add(segment_index as u16)
             .to_be_bytes(),
@@ -518,26 +990,26 @@ fn build_ipv4_udp_segment(
     let udp_len = u16::try_from(UdpHeader::LEN + payload.len())
         .expect("a UDP-L4 IPv4 segment fits in the input UDP length");
     let udp_len_offset = ip_header_len + offset_of!(UdpHeader, length);
-    buf[udp_len_offset..udp_len_offset + 2].copy_from_slice(&udp_len.to_be_bytes());
+    seg[udp_len_offset..udp_len_offset + 2].copy_from_slice(&udp_len.to_be_bytes());
     let udp_checksum_offset = ip_header_len + offset_of!(UdpHeader, checksum);
-    buf[udp_checksum_offset..udp_checksum_offset + 2].fill(0);
+    seg[udp_checksum_offset..udp_checksum_offset + 2].fill(0);
     if checksum_udp {
-        let ip = Ipv4Header::ref_from_bytes(&buf[..ip_header_len])
+        let ip = Ipv4Header::ref_from_bytes(&seg[..ip_header_len])
             .expect("validated IPv4 header and options are present");
-        let udp = Udp::<[u8]>::ref_from_bytes(&buf[ip_header_len..])
+        let udp = Udp::<[u8]>::ref_from_bytes(&seg[ip_header_len..])
             .expect("validated UDP header and segment payload are present");
         let pseudo_header =
             PseudoHeaderV4::from_udp(ip.source_address, ip.destination_address, udp);
         let checksum = checksum_udp_with_skip(pseudo_header, udp);
-        buf[udp_checksum_offset..udp_checksum_offset + 2].copy_from_slice(&checksum.to_be_bytes());
+        seg[udp_checksum_offset..udp_checksum_offset + 2].copy_from_slice(&checksum.to_be_bytes());
     }
 
     let ip_checksum_offset = offset_of!(Ipv4Header, header_checksum);
-    buf[ip_checksum_offset..ip_checksum_offset + 2].fill(0);
-    let ip_checksum = checksum_ipv4_with_skip(&buf[..ip_header_len]);
-    buf[ip_checksum_offset..ip_checksum_offset + 2].copy_from_slice(&ip_checksum.to_be_bytes());
+    seg[ip_checksum_offset..ip_checksum_offset + 2].fill(0);
+    let ip_checksum = checksum_ipv4_with_skip(&seg[..ip_header_len]);
+    seg[ip_checksum_offset..ip_checksum_offset + 2].copy_from_slice(&ip_checksum.to_be_bytes());
 
-    Packet::from_bytes(buf.split())
+    take_tcp_segment(buf)
         .try_into_ip()
         .expect("a rebuilt IPv4 UDP segment is a valid IP packet")
 }
@@ -545,34 +1017,37 @@ fn build_ipv4_udp_segment(
 /// Rebuild one IPv6 UDP segment, including its lengths and mandatory UDP checksum.
 fn build_ipv6_udp_segment(buf: &mut BytesMut, headers: &[u8], payload: &[u8]) -> Packet<Ip> {
     buf.clear();
+    buf.extend_from_slice(&[0u8; TCP_SEGMENT_HEADROOM]);
     buf.extend_from_slice(headers);
     buf.extend_from_slice(payload);
 
-    let ipv6_payload_len = u16::try_from(buf.len() - Ipv6Header::LEN)
+    let seg = &mut buf[TCP_SEGMENT_HEADROOM..];
+    let ipv6_payload_len = u16::try_from(seg.len() - Ipv6Header::LEN)
         .expect("a UDP-L4 IPv6 segment fits in the input payload length");
     let ipv6_payload_len_offset = offset_of!(Ipv6Header, payload_length);
-    buf[ipv6_payload_len_offset..ipv6_payload_len_offset + 2]
+    seg[ipv6_payload_len_offset..ipv6_payload_len_offset + 2]
         .copy_from_slice(&ipv6_payload_len.to_be_bytes());
 
     let udp_len = u16::try_from(UdpHeader::LEN + payload.len())
         .expect("a UDP-L4 IPv6 segment fits in the input UDP length");
     let udp_len_offset = Ipv6Header::LEN + offset_of!(UdpHeader, length);
-    buf[udp_len_offset..udp_len_offset + 2].copy_from_slice(&udp_len.to_be_bytes());
+    seg[udp_len_offset..udp_len_offset + 2].copy_from_slice(&udp_len.to_be_bytes());
     let udp_checksum_offset = Ipv6Header::LEN + offset_of!(UdpHeader, checksum);
-    buf[udp_checksum_offset..udp_checksum_offset + 2].fill(0);
-    let ip = Ipv6Header::ref_from_bytes(&buf[..Ipv6Header::LEN])
+    seg[udp_checksum_offset..udp_checksum_offset + 2].fill(0);
+    let ip = Ipv6Header::ref_from_bytes(&seg[..Ipv6Header::LEN])
         .expect("validated IPv6 header is present");
-    let udp = Udp::<[u8]>::ref_from_bytes(&buf[Ipv6Header::LEN..])
+    let udp = Udp::<[u8]>::ref_from_bytes(&seg[Ipv6Header::LEN..])
         .expect("validated UDP header and segment payload are present");
     let pseudo_header = PseudoHeaderV6::from_udp(ip.source_address, ip.destination_address, udp);
     let checksum = checksum_udp_with_skip(pseudo_header, udp);
-    buf[udp_checksum_offset..udp_checksum_offset + 2].copy_from_slice(&checksum.to_be_bytes());
+    seg[udp_checksum_offset..udp_checksum_offset + 2].copy_from_slice(&checksum.to_be_bytes());
 
-    Packet::from_bytes(buf.split())
+    take_tcp_segment(buf)
         .try_into_ip()
         .expect("a rebuilt IPv6 UDP segment is a valid IP packet")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn new_tso_iter_ipv4_with_options(
     mut packet: Packet<[u8]>,
     header_len: usize,
@@ -580,7 +1055,7 @@ fn new_tso_iter_ipv4_with_options(
     needs_csum: bool,
     csum_start: usize,
     csum_offset: usize,
-) -> io::Result<TsoIter> {
+) -> io::Result<TsoIter<'static>> {
     let (ip_header, ip_header_len, total_len) = ipv4_header_and_lengths(packet.as_ref())?;
     if ip_header.fragment_offset() != 0 || ip_header.more_fragments() {
         return Err(invalid_vnet("TCPv4 GSO metadata on a fragmented packet"));
@@ -611,15 +1086,17 @@ fn new_tso_iter_ipv4_with_options(
     let payload_len = tcp_bytes.len() - tcp_header_len;
     packet.truncate(total_len);
     let headers = Packet::from_bytes(packet.buf_mut().split_to(expected_header_len));
-    let payload = packet;
+    let payload_bytes = packet.buf_mut().split();
 
     if payload_len <= gso_size {
-        let mut buf = BytesMut::with_capacity(expected_header_len + payload_len);
+        let mut buf = BytesMut::with_capacity(
+            TCP_SEGMENT_HEADROOM + expected_header_len + payload_len + TCP_SEGMENT_TAILROOM,
+        );
         let packet = build_ipv4_tcp_segment(
             &mut buf,
             headers.as_ref(),
             ip_header_len,
-            payload.as_ref(),
+            payload_bytes.as_ref(),
             0,
             gso_size,
             true,
@@ -630,18 +1107,23 @@ fn new_tso_iter_ipv4_with_options(
     }
 
     let segment_count = payload_len.div_ceil(gso_size);
-    let capacity = expected_header_len
+    let capacity = (TCP_SEGMENT_HEADROOM + expected_header_len + TCP_SEGMENT_TAILROOM)
         .checked_mul(segment_count)
         .and_then(|headers_len| headers_len.checked_add(payload_len))
         .ok_or_else(|| invalid_vnet("TCPv4 TSO packet size overflow"))?;
 
+    let payload_end = payload_bytes.len();
     Ok(TsoIter::CoalescedIpv4WithOptions {
         buf: BytesMut::with_capacity(capacity),
         i: 0,
         segment_payload_len: gso_size,
         headers,
         ip_header_len,
-        payload,
+        payload: SegmentSource::Owned {
+            bytes: payload_bytes,
+            offset: 0,
+            end: payload_end,
+        },
     })
 }
 
@@ -658,19 +1140,21 @@ fn build_ipv4_tcp_segment(
     let total_len = headers.len() + payload.len();
     let total_len = u16::try_from(total_len).expect("TSO segment fits in the input IPv4 length");
     buf.clear();
+    buf.extend_from_slice(&[0u8; TCP_SEGMENT_HEADROOM]);
     buf.extend_from_slice(headers);
     buf.extend_from_slice(payload);
 
+    let seg = &mut buf[TCP_SEGMENT_HEADROOM..];
     let total_len_offset = offset_of!(Ipv4Header, total_len);
-    buf[total_len_offset..total_len_offset + 2].copy_from_slice(&total_len.to_be_bytes());
+    seg[total_len_offset..total_len_offset + 2].copy_from_slice(&total_len.to_be_bytes());
 
     let identification_offset = offset_of!(Ipv4Header, identification);
     let identification = u16::from_be_bytes(
-        buf[identification_offset..identification_offset + 2]
+        seg[identification_offset..identification_offset + 2]
             .try_into()
             .expect("fixed IPv4 identification field"),
     );
-    buf[identification_offset..identification_offset + 2].copy_from_slice(
+    seg[identification_offset..identification_offset + 2].copy_from_slice(
         &identification
             .wrapping_add(segment_index as u16)
             .to_be_bytes(),
@@ -678,41 +1162,41 @@ fn build_ipv4_tcp_segment(
 
     let tcp_seq_offset = ip_header_len + offset_of!(TcpHeader, seq_num);
     let sequence = u32::from_be_bytes(
-        buf[tcp_seq_offset..tcp_seq_offset + 4]
+        seg[tcp_seq_offset..tcp_seq_offset + 4]
             .try_into()
             .expect("fixed TCP sequence field"),
     );
     let sequence_delta = segment_payload_len.wrapping_mul(segment_index) as u32;
-    buf[tcp_seq_offset..tcp_seq_offset + 4]
+    seg[tcp_seq_offset..tcp_seq_offset + 4]
         .copy_from_slice(&sequence.wrapping_add(sequence_delta).to_be_bytes());
 
     if !is_last_segment {
         let flags_offset = ip_header_len + offset_of!(TcpHeader, flags);
-        buf[flags_offset] &= !(0x01 | 0x08); // FIN and PSH belong only to the final segment.
+        seg[flags_offset] &= !(0x01 | 0x08); // FIN and PSH belong only to the final segment.
     }
 
     let tcp_checksum_offset = ip_header_len + offset_of!(TcpHeader, checksum);
-    buf[tcp_checksum_offset..tcp_checksum_offset + 2].fill(0);
-    let ip_header = Ipv4Header::ref_from_bytes(&buf[..Ipv4Header::LEN])
+    seg[tcp_checksum_offset..tcp_checksum_offset + 2].fill(0);
+    let ip_header = Ipv4Header::ref_from_bytes(&seg[..Ipv4Header::LEN])
         .expect("validated IPv4 header is present");
-    let tcp = Tcp::<[u8]>::ref_from_bytes(&buf[ip_header_len..])
+    let tcp = Tcp::<[u8]>::ref_from_bytes(&seg[ip_header_len..])
         .expect("validated TCP header and segment payload are present");
     let pseudo_header =
         PseudoHeaderV4::from_tcp(ip_header.source_address, ip_header.destination_address, tcp);
     let tcp_checksum = checksum_tcp_with_skip(pseudo_header, tcp);
-    buf[tcp_checksum_offset..tcp_checksum_offset + 2].copy_from_slice(&tcp_checksum.to_be_bytes());
+    seg[tcp_checksum_offset..tcp_checksum_offset + 2].copy_from_slice(&tcp_checksum.to_be_bytes());
 
     let ip_checksum_offset = offset_of!(Ipv4Header, header_checksum);
-    buf[ip_checksum_offset..ip_checksum_offset + 2].fill(0);
-    let ip_checksum = checksum_ipv4_with_skip(&buf[..ip_header_len]);
-    buf[ip_checksum_offset..ip_checksum_offset + 2].copy_from_slice(&ip_checksum.to_be_bytes());
+    seg[ip_checksum_offset..ip_checksum_offset + 2].fill(0);
+    let ip_checksum = checksum_ipv4_with_skip(&seg[..ip_header_len]);
+    seg[ip_checksum_offset..ip_checksum_offset + 2].copy_from_slice(&ip_checksum.to_be_bytes());
 
-    Packet::from_bytes(buf.split())
+    take_tcp_segment(buf)
         .try_into_ip()
         .expect("a rebuilt IPv4 TCP segment is a valid IP packet")
 }
 
-pub(super) fn single_packet(packet: Packet<Ip>) -> TsoIter {
+pub(super) fn single_packet(packet: Packet<Ip>) -> TsoIter<'static> {
     TsoIter::SinglePacket {
         packet: Some(packet),
     }
@@ -797,10 +1281,10 @@ fn complete_partial_checksum_ipv4(
 
     packet.truncate(total_len);
     let checksum_start = csum_start + checksum_offset;
-    packet.buf_mut()[checksum_start..checksum_start + 2].copy_from_slice(&checksum.to_be_bytes());
-    packet.buf_mut()[10..12].fill(0);
-    let ip_checksum = checksum_ipv4_with_skip(&packet.as_ref()[..ip_header_len]);
-    packet.buf_mut()[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+    packet[checksum_start..checksum_start + 2].copy_from_slice(&checksum.to_be_bytes());
+    packet[10..12].fill(0);
+    let ip_checksum = checksum_ipv4_with_skip(&packet[..ip_header_len]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     packet
         .try_into_ip()
@@ -890,7 +1374,7 @@ fn complete_partial_checksum(
 }
 
 /// An iterator that segments TUN TCP and UDP superpackets into ordered IP packets.
-pub enum TsoIter {
+pub enum TsoIter<'a> {
     SinglePacket {
         packet: Option<Packet<Ip>>,
     },
@@ -900,7 +1384,7 @@ pub enum TsoIter {
         segment_payload_len: usize,
         headers: Packet<[u8]>,
         ip_header_len: usize,
-        payload: Packet<[u8]>,
+        payload: SegmentSource<'a>,
     },
     CoalescedIpv4 {
         buf: BytesMut,
@@ -909,7 +1393,7 @@ pub enum TsoIter {
         segment_payload_len: usize,
 
         headers: Packet<Ipv4<Tcp>>,
-        payload: Packet<[u8]>,
+        payload: SegmentSource<'a>,
     },
     CoalescedIpv6 {
         buf: BytesMut,
@@ -918,7 +1402,7 @@ pub enum TsoIter {
         segment_payload_len: usize,
 
         headers: Packet<Ipv6<Tcp>>,
-        payload: Packet<[u8]>,
+        payload: SegmentSource<'a>,
     },
     /// A UDP-L4 GSO frame with one reusable output buffer and its remaining payload.
     CoalescedUdp {
@@ -926,12 +1410,12 @@ pub enum TsoIter {
         i: usize,
         segment_payload_len: usize,
         headers: Packet<[u8]>,
-        payload: Packet<[u8]>,
+        payload: SegmentSource<'a>,
         ip_version: UdpGsoIpVersion,
     },
 }
 
-impl Iterator for TsoIter {
+impl Iterator for TsoIter<'_> {
     type Item = Packet<Ip>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -946,18 +1430,13 @@ impl Iterator for TsoIter {
                 ip_header_len,
                 payload,
             } => {
-                if payload.is_empty() {
-                    return None;
-                }
-
-                let len = payload.len().min(*segment_payload_len);
-                let segment_payload = payload.buf_mut().split_to(len).freeze();
-                let is_last_segment = payload.is_empty();
+                let (segment_payload, is_last_segment) =
+                    payload.take_chunk(*segment_payload_len)?;
                 let packet = build_ipv4_tcp_segment(
                     buf,
                     headers.as_ref(),
                     *ip_header_len,
-                    &segment_payload,
+                    segment_payload,
                     *i,
                     *segment_payload_len,
                     is_last_segment,
@@ -973,14 +1452,8 @@ impl Iterator for TsoIter {
                 headers,
                 payload,
             } => {
-                if payload.is_empty() {
-                    return None;
-                }
-
-                let len = payload.len().min(*segment_payload_len);
-                let segment_payload = payload.buf_mut().split_to(len).freeze();
-
-                let is_last_segment = payload.is_empty();
+                let (segment_payload, is_last_segment) =
+                    payload.take_chunk(*segment_payload_len)?;
 
                 // Headers from the original TSO packet
                 let ipv4_header = &headers.header;
@@ -1041,10 +1514,12 @@ impl Iterator for TsoIter {
                     segment_headers.payload.set_psh(false);
                 }
 
-                // Copy the data into the large `buf` allocation and split it off into Packet.
+                // Write leading headroom plus IP/TCP headers and payload into `buf`, then split
+                // off the segment with trailing room for WireGuard padding and Poly1305 tag.
+                buf.extend_from_slice(&[0u8; TCP_SEGMENT_HEADROOM]);
                 buf.extend_from_slice(segment_headers.as_bytes());
                 buf.extend_from_slice(tcp_options);
-                buf.extend_from_slice(&segment_payload);
+                buf.extend_from_slice(segment_payload);
                 let packet = take_tcp_segment(buf);
 
                 let mut packet = packet
@@ -1069,14 +1544,8 @@ impl Iterator for TsoIter {
                 headers,
                 payload,
             } => {
-                if payload.is_empty() {
-                    return None;
-                }
-
-                let len = payload.len().min(*segment_payload_len);
-                let segment_payload = payload.buf_mut().split_to(len).freeze();
-
-                let is_last_segment = payload.is_empty();
+                let (segment_payload, is_last_segment) =
+                    payload.take_chunk(*segment_payload_len)?;
 
                 // Headers from the original TSO packet
                 let ipv6_header = &headers.header;
@@ -1124,10 +1593,12 @@ impl Iterator for TsoIter {
                     segment_headers.payload.set_psh(false);
                 }
 
-                // Copy the data into the large `buf` allocation and split it off into Packet.
+                // Write leading headroom plus IP/TCP headers and payload into `buf`, then split
+                // off the segment with trailing room for WireGuard padding and Poly1305 tag.
+                buf.extend_from_slice(&[0u8; TCP_SEGMENT_HEADROOM]);
                 buf.extend_from_slice(segment_headers.as_bytes());
                 buf.extend_from_slice(tcp_options);
-                buf.extend_from_slice(&segment_payload);
+                buf.extend_from_slice(segment_payload);
                 let packet = take_tcp_segment(buf);
 
                 let mut packet = packet
@@ -1151,14 +1622,9 @@ impl Iterator for TsoIter {
                 payload,
                 ip_version,
             } => {
-                if payload.is_empty() {
-                    return None;
-                }
-
-                let len = payload.len().min(*segment_payload_len);
-                let segment_payload = payload.buf_mut().split_to(len).freeze();
+                let (segment_payload, _) = payload.take_chunk(*segment_payload_len)?;
                 let packet =
-                    build_udp_gso_segment(buf, headers.as_ref(), &segment_payload, *i, *ip_version);
+                    build_udp_gso_segment(buf, headers.as_ref(), segment_payload, *i, *ip_version);
                 *i += 1;
                 Some(packet)
             }
@@ -1904,5 +2370,52 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Verifies that live TUN reads via `new_tso_iter_from_vnet_read` emit both TSO segments
+    /// and non-GSO single packets with `WgDataHeader::LEN` headroom and in-place tailroom.
+    #[tokio::test]
+    async fn vnet_read_reserves_wg_headroom_for_tso_and_single_packets() {
+        let mut pool = PacketBufPool::new(8);
+
+        // Multi-segment TCPv4 TSO superpacket borrowed directly from `read_buf`.
+        let payload = [0x61_u8; 40];
+        let packet = ipv4_tcp_packet(&payload, &[]);
+        let header = vnet_header(
+            GsoType::VIRTIO_NET_HDR_GSO_TCPV4,
+            16,
+            (Ipv4Header::LEN + TcpHeader::LEN) as u16,
+        );
+        let raw = vnet_frame(header, packet.as_bytes());
+        let read_buf = tokio::sync::Mutex::new(BytesMut::from(raw.as_bytes()));
+        let guard = read_buf.lock().await;
+        let len = guard.len();
+        let segments: Vec<_> = new_tso_iter_from_vnet_read(guard, len, &mut pool)
+            .unwrap()
+            .collect();
+        assert_eq!(segments.len(), 3);
+        for seg in segments {
+            assert_eq!(seg.headroom(), WgDataHeader::LEN);
+            let mut raw_seg = seg.into_bytes();
+            let ip_ptr = raw_seg.as_ptr();
+            assert!(raw_seg.claim_headroom_and_extend_tail(WgDataHeader::LEN, WgData::TAG_LEN));
+            assert_eq!(raw_seg[WgDataHeader::LEN..].as_ptr(), ip_ptr);
+        }
+
+        // Single non-GSO packet copied once into the pool with headroom.
+        let single_hdr = vnet_header(GsoType::VIRTIO_NET_HDR_GSO_NONE, 0, 0);
+        let single_raw = vnet_frame(single_hdr, packet.as_bytes());
+        let read_buf = tokio::sync::Mutex::new(BytesMut::from(single_raw.as_bytes()));
+        let guard = read_buf.lock().await;
+        let len = guard.len();
+        let singles: Vec<_> = new_tso_iter_from_vnet_read(guard, len, &mut pool)
+            .unwrap()
+            .collect();
+        assert_eq!(singles.len(), 1);
+        assert_eq!(singles[0].headroom(), WgDataHeader::LEN);
+        let mut raw_single = singles.into_iter().next().unwrap().into_bytes();
+        let ip_ptr = raw_single.as_ptr();
+        assert!(raw_single.claim_headroom_and_extend_tail(WgDataHeader::LEN, WgData::TAG_LEN));
+        assert_eq!(raw_single[WgDataHeader::LEN..].as_ptr(), ip_ptr);
     }
 }
