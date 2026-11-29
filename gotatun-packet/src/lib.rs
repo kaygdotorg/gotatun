@@ -124,6 +124,16 @@ pub struct Packet<Kind: ?Sized = [u8]> {
 struct PacketInner {
     buf: BytesMut,
 
+    /// Leading bytes inside `buf` reserved for an outer protocol header (such as
+    /// [`WgDataHeader`]) that will be prepended before transmission.
+    ///
+    /// INVARIANT: `headroom <= buf.len()`.
+    ///
+    /// Keeping this prefix inside the same `BytesMut` lets producers write the inner IP packet
+    /// after the reserved header bytes so WireGuard encapsulation can claim the prefix in O(1)
+    /// without shifting the payload forward with `memmove`.
+    headroom: usize,
+
     // If the [BytesMut] was allocated by a [PacketBufPool], this will return the buffer to be
     // re-used later.
     _return_to_pool: Option<ReturnToPool>,
@@ -154,7 +164,7 @@ impl<T: IntoBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
 
     #[cfg(test)]
     fn buf(&self) -> &[u8] {
-        &self.inner.buf
+        &self.inner.buf[self.inner.headroom..]
     }
 }
 
@@ -164,6 +174,7 @@ impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
         Self {
             inner: PacketInner {
                 buf: BytesMut::from(payload.as_bytes()),
+                headroom: 0,
                 _return_to_pool: None,
             },
             _kind: PhantomData::<T>,
@@ -179,6 +190,7 @@ impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
         mut self,
         payload: &Y,
     ) -> Packet<Y> {
+        self.inner.headroom = 0;
         self.inner.buf.clear();
         self.inner.buf.extend_from_slice(payload.as_bytes());
         self.cast()
@@ -188,7 +200,7 @@ impl<T: IntoBytes + FromBytes + KnownLayout + Immutable + ?Sized> Packet<T> {
 impl AsRef<[u8]> for Packet<[u8]> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        self.inner.buf.as_ref()
+        &self.inner.buf[self.inner.headroom..]
     }
 }
 
@@ -254,10 +266,18 @@ impl Default for Packet<[u8]> {
         Self {
             inner: PacketInner {
                 buf: BytesMut::default(),
+                headroom: 0,
                 _return_to_pool: None,
             },
             _kind: PhantomData,
         }
+    }
+}
+
+impl<Kind: ?Sized> Packet<Kind> {
+    /// Number of reserved leading bytes hidden before this packet's visible payload.
+    pub fn headroom(&self) -> usize {
+        self.inner.headroom
     }
 }
 
@@ -270,6 +290,7 @@ impl Packet<[u8]> {
         Self {
             inner: PacketInner {
                 buf: bytes,
+                headroom: 0,
                 _return_to_pool: Some(return_to_pool),
             },
             _kind: PhantomData::<[u8]>,
@@ -281,19 +302,105 @@ impl Packet<[u8]> {
         Self {
             inner: PacketInner {
                 buf: bytes,
+                headroom: 0,
                 _return_to_pool: None,
             },
             _kind: PhantomData::<[u8]>,
         }
     }
 
-    /// See [`BytesMut::truncate`].
-    pub fn truncate(&mut self, new_len: usize) {
-        self.inner.buf.truncate(new_len);
+    /// Create a `Packet<[u8]>` whose visible payload starts at `headroom` inside `bytes`.
+    ///
+    /// The leading `headroom` bytes stay in the backing buffer so a later encapsulation step can
+    /// reclaim them via [`Packet::claim_headroom_and_extend_tail`] without shifting the payload.
+    ///
+    /// # Panics
+    /// Panics if `headroom > bytes.len()`.
+    pub fn from_bytes_with_headroom(bytes: BytesMut, headroom: usize) -> Self {
+        assert!(
+            headroom <= bytes.len(),
+            "packet headroom ({headroom}) exceeds buffer length ({})",
+            bytes.len()
+        );
+        Self {
+            inner: PacketInner {
+                buf: bytes,
+                headroom,
+                _return_to_pool: None,
+            },
+            _kind: PhantomData::<[u8]>,
+        }
     }
 
-    /// Get direct mutable access to the backing buffer.
+    /// Mark the leading `headroom` bytes of the backing buffer as reserved prefix space.
+    ///
+    /// Callers that write `headroom` leading bytes followed by an IP packet into a pooled buffer
+    /// call this before decoding so subsequent views see only the IP bytes while encapsulation
+    /// can reclaim the prefix without shifting the payload.
+    ///
+    /// # Panics
+    /// Panics if `headroom > self.inner.buf.len()`.
+    pub fn set_headroom(&mut self, headroom: usize) {
+        assert!(
+            headroom <= self.inner.buf.len(),
+            "packet headroom ({headroom}) exceeds buffer length ({})",
+            self.inner.buf.len()
+        );
+        self.inner.headroom = headroom;
+    }
+
+    /// Truncate the visible packet payload to `new_len`, preserving any reserved headroom.
+    pub fn truncate(&mut self, new_len: usize) {
+        self.inner
+            .buf
+            .truncate(self.inner.headroom.saturating_add(new_len));
+    }
+
+    /// Resize the visible packet payload to `new_len`, filling new bytes with `value` while
+    /// preserving any reserved leading headroom.
+    pub fn resize(&mut self, new_len: usize, value: u8) {
+        let target = self
+            .inner
+            .headroom
+            .checked_add(new_len)
+            .expect("packet length overflow");
+        self.inner.buf.resize(target, value);
+    }
+
+    /// Reclaim `header_len` bytes of reserved leading headroom and append `tail_len` zero bytes
+    /// at the end of the packet in place.
+    ///
+    /// Returns `true` when the packet had at least `header_len` bytes of headroom, avoiding any
+    /// payload shift (`memmove`). Returns `false` without changing the visible bytes when the
+    /// packet has less than `header_len` bytes of headroom.
+    pub fn claim_headroom_and_extend_tail(&mut self, header_len: usize, tail_len: usize) -> bool {
+        if self.inner.headroom < header_len {
+            return false;
+        }
+        let extra = self.inner.headroom - header_len;
+        if extra > 0 {
+            self.inner.buf.advance(extra);
+        }
+        self.inner.headroom = 0;
+        let new_len = self
+            .inner
+            .buf
+            .len()
+            .checked_add(tail_len)
+            .expect("packet length overflow");
+        self.inner.buf.resize(new_len, 0);
+        true
+    }
+
+    /// Get direct mutable access to the backing buffer starting at the visible packet bytes.
+    ///
+    /// Any reserved leading headroom is discarded first so callers always see index 0 as the
+    /// first visible byte of the packet.
     pub fn buf_mut(&mut self) -> &mut BytesMut {
+        if self.inner.headroom > 0 {
+            self.inner.buf.advance(self.inner.headroom);
+            self.inner.headroom = 0;
+        }
         &mut self.inner.buf
     }
 
@@ -465,21 +572,28 @@ impl<T: PoD + ?Sized> Packet<Ipv4<T>> {
             Ipv4Header::LEN,
             "IPv4 header length must be 20 bytes (IHL = 5)"
         );
-        self.inner.buf.advance(Ipv4Header::LEN);
+        self.inner
+            .buf
+            .advance(self.inner.headroom + Ipv4Header::LEN);
+        self.inner.headroom = 0;
         self.cast::<T>()
     }
 }
 impl<T: PoD + ?Sized> Packet<Ipv6<T>> {
     /// Strip the IPv6 header and return the payload.
     pub fn into_payload(mut self) -> Packet<T> {
-        self.inner.buf.advance(Ipv6Header::LEN);
+        self.inner
+            .buf
+            .advance(self.inner.headroom + Ipv6Header::LEN);
+        self.inner.headroom = 0;
         self.cast::<T>()
     }
 }
 impl<T: PoD + ?Sized> Packet<Udp<T>> {
     /// Strip the UDP header and return the payload.
     pub fn into_payload(mut self) -> Packet<T> {
-        self.inner.buf.advance(UdpHeader::LEN);
+        self.inner.buf.advance(self.inner.headroom + UdpHeader::LEN);
+        self.inner.headroom = 0;
         self.cast::<T>()
     }
 }
@@ -491,7 +605,7 @@ where
     type Target = Kind;
 
     fn deref(&self) -> &Self::Target {
-        Self::Target::ref_from_bytes(&self.inner.buf)
+        Self::Target::ref_from_bytes(&self.inner.buf[self.inner.headroom..])
             .expect("We have previously checked that the payload is valid")
     }
 }
@@ -501,7 +615,7 @@ where
     Kind: PoD + ?Sized,
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        Self::Target::mut_from_bytes(&mut self.inner.buf)
+        Self::Target::mut_from_bytes(&mut self.inner.buf[self.inner.headroom..])
             .expect("We have previously checked that the payload is valid")
     }
 }
@@ -512,6 +626,7 @@ impl<Kind: ?Sized> Clone for Packet<Kind> {
         Self {
             inner: PacketInner {
                 buf: self.inner.buf.clone(),
+                headroom: self.inner.headroom,
                 _return_to_pool: None, // Clone does not return to pool
             },
             _kind: PhantomData,
@@ -525,5 +640,56 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Packet").field(&self.deref()).finish()
+    }
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::*;
+
+    /// Verifies that headroom hides leading bytes from slices, preserves them across
+    /// `truncate` and `resize`, and reclaims them in place without shifting the payload.
+    #[test]
+    fn headroom_reclaims_prefix_without_shifting_payload() {
+        let mut raw = BytesMut::with_capacity(16 + 4 + 16);
+        raw.extend_from_slice(&[0xaa; 16]);
+        raw.extend_from_slice(&[1, 2, 3, 4]);
+        let payload_ptr = raw[16..].as_ptr();
+
+        let mut packet = Packet::from_bytes_with_headroom(raw, 16);
+        assert_eq!(packet.headroom(), 16);
+        assert_eq!(&*packet, &[1, 2, 3, 4]);
+
+        packet.resize(6, 0);
+        assert_eq!(packet.headroom(), 16);
+        assert_eq!(&*packet, &[1, 2, 3, 4, 0, 0]);
+
+        packet.truncate(4);
+        assert_eq!(packet.headroom(), 16);
+        assert_eq!(&*packet, &[1, 2, 3, 4]);
+
+        assert!(packet.claim_headroom_and_extend_tail(16, 16));
+        assert_eq!(packet.headroom(), 0);
+        assert_eq!(packet.len(), 16 + 4 + 16);
+        assert_eq!(&packet[16..20], &[1, 2, 3, 4]);
+        assert_eq!(&packet[20..36], &[0; 16]);
+        assert_eq!(
+            packet[16..].as_ptr(),
+            payload_ptr,
+            "payload must stay at the exact same address without memmove"
+        );
+    }
+
+    /// Verifies that `buf_mut` drops reserved headroom so legacy callers always see index 0
+    /// as the first visible payload byte.
+    #[test]
+    fn buf_mut_drops_headroom_before_exposing_bytes_mut() {
+        let mut raw = BytesMut::new();
+        raw.extend_from_slice(&[0xff; 16]);
+        raw.extend_from_slice(&[9, 8, 7]);
+        let mut packet = Packet::from_bytes_with_headroom(raw, 16);
+
+        assert_eq!(packet.buf_mut().as_ref(), &[9, 8, 7]);
+        assert_eq!(packet.headroom(), 0);
     }
 }
