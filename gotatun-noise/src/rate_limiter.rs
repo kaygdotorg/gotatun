@@ -263,3 +263,19 @@ impl RateLimiter {
         Ok(handshake)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Keep the cookie cipher's key wipe enabled across dependency updates.
+
+    use super::XChaCha20Poly1305;
+
+    /// The upstream marker is available only when the cipher wipes its key on drop.
+    #[test]
+    fn cookie_cipher_zeroizes_its_key_on_drop() {
+        /// Require the production cookie cipher to implement the upstream marker.
+        fn requires_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+        requires_zeroize_on_drop::<XChaCha20Poly1305>();
+    }
+}
