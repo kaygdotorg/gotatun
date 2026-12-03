@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stopping a connection now closes its UDP socket before it returns. A reconfiguration that
   keeps the port (for example a new private key through UAPI `set`) could fail with
   "Address already in use" while the old socket was still being released.
+- Wipe the handshake cookie keys on drop again (the `zeroize` feature of `chacha20poly1305`, opt-in
+  since 0.11), and keep preshared keys that pass through UAPI `get` and `set` in wiping memory
+  instead of plain arrays. This continues note _[3.5 Sensitive data not protected in memory]_.
 
 
 ## [0.10.3] - 2026-11-09

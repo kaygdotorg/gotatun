@@ -53,6 +53,7 @@ tracing = { workspace = true }
 tun = { workspace = true, default-features = false, features = ["async"], optional = true }
 typed-builder = { workspace = true }
 zerocopy = { workspace = true, features = ["derive", "std"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
