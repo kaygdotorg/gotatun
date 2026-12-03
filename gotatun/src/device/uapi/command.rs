@@ -22,8 +22,10 @@ use std::{
 use eyre::{WrapErr, bail, ensure, eyre};
 use ipnetwork::IpNetwork;
 use typed_builder::TypedBuilder;
+use zeroize::Zeroizing;
 
-use crate::serialization::KeyBytes;
+use crate::noise::PresharedKey;
+use crate::serialization::{KeyBytes, decode_key};
 
 #[cfg(feature = "daita-uapi")]
 use crate::device::daita::DaitaSettings;
@@ -200,10 +202,10 @@ pub struct Peer {
     #[builder(setter(into))]
     pub public_key: KeyBytes,
 
-    /// The preshared-key of the previously added peer entry. The value may be all zero in the case
-    /// of a set operation, in which case it indicates that the preshared-key should be removed.
+    /// The peer's preshared key, stored in the same wiping allocation as the
+    /// tunnel's key. An empty or all-zero key on the wire requests removal.
     #[builder(default, setter(strip_option, into))]
-    pub preshared_key: Option<SetUnset<KeyBytes>>,
+    pub preshared_key: Option<SetUnset<PresharedKey>>,
 
     /// The value for this key is either `IP:port` for IPv4 or `[IP]:port` for IPv6, indicating the
     /// endpoint of the previously added peer entry.
@@ -495,11 +497,26 @@ impl<T: Display> Display for SetUnset<T> {
 
 impl Display for KeyBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in &self.0 {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        write_key_hex(f, &self.0)
     }
+}
+
+impl Display for SetUnset<PresharedKey> {
+    /// Write the key for a UAPI response. Debug output redacts it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SetUnset::Set(key) => write_key_hex(f, key.as_bytes()),
+            SetUnset::Unset => Ok(()),
+        }
+    }
+}
+
+/// Write a key as lowercase hex without making an intermediate key string.
+fn write_key_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; 32]) -> fmt::Result {
+    for b in bytes {
+        write!(f, "{b:02x}")?;
+    }
+    Ok(())
 }
 
 macro_rules! parse_opt {
@@ -640,12 +657,13 @@ impl SetPeer {
                     *preshared_key = Some(if v.is_empty() {
                         SetUnset::Unset
                     } else {
-                        let key_bytes: KeyBytes =
-                            v.parse().map_err(|e| eyre!("Failed to parse {k:?}: {e}"))?;
-                        if key_bytes.0.iter().all(|&b| b == 0) {
+                        let mut key_bytes = Zeroizing::new([0u8; 32]);
+                        decode_key(v, &mut key_bytes)
+                            .map_err(|e| eyre!("Failed to parse {k:?}: {e}"))?;
+                        if key_bytes.iter().all(|&b| b == 0) {
                             SetUnset::Unset
                         } else {
-                            SetUnset::Set(key_bytes)
+                            SetUnset::Set(PresharedKey::take_from(&mut key_bytes))
                         }
                     });
                 }
