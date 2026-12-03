@@ -37,10 +37,10 @@ pub mod command;
 
 use super::{Connection, DeviceState, Reconfigure};
 use crate::device::DeviceTransports;
-#[cfg(feature = "daita-uapi")]
-use crate::device::uapi::command::SetUnset;
 use crate::serialization::KeyBytes;
-use command::{Get, GetPeer, GetResponse, Peer, Request, Response, Set, SetPeer, SetResponse};
+use command::{
+    Get, GetPeer, GetResponse, Peer, Request, Response, Set, SetPeer, SetResponse, SetUnset,
+};
 use eyre::{Context, bail, eyre};
 use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use libc::EINVAL;
@@ -502,9 +502,7 @@ async fn on_api_get(_: Get, d: &DeviceState<impl DeviceTransports>) -> GetRespon
         peers.push(GetPeer {
             peer: Peer {
                 public_key: KeyBytes(*public_key.as_bytes()),
-                preshared_key: peer
-                    .preshared_key()
-                    .map(|key| command::SetUnset::Set(KeyBytes(*key.as_bytes()))),
+                preshared_key: peer.preshared_key().cloned().map(SetUnset::Set),
                 endpoint,
                 persistent_keepalive_interval: peer.persistent_keepalive(),
                 allowed_ip: peer.allowed_ips().collect(),
@@ -660,10 +658,10 @@ async fn on_api_set(
         }
 
         match preshared_key {
-            Some(command::SetUnset::Set(psk)) => {
-                new_peer.preshared_key = Some(psk.0.into());
+            Some(SetUnset::Set(psk)) => {
+                new_peer.preshared_key = Some(psk);
             }
-            Some(command::SetUnset::Unset) => {
+            Some(SetUnset::Unset) => {
                 new_peer.preshared_key = None;
             }
             None => (),
@@ -718,8 +716,88 @@ fn validate_set(set: &Set) -> Result<(), i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EINVAL, validate_set};
-    use crate::{device::uapi::command::SetPeer, serialization::KeyBytes};
+    use super::{EINVAL, Get, Request, Response, SetPeer, SetUnset, UapiServer, validate_set};
+    use crate::{
+        device::{DeviceBuilder, tests::mock::mock_tun},
+        serialization::KeyBytes,
+        udp::channel::{UdpChannelFactory, UdpChannelV4, UdpChannelV6},
+    };
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Set and get a key through the real device control path over in-memory transports.
+    /// Both directions share the same wiping allocation, even after the peer clears the key.
+    #[tokio::test]
+    async fn preshared_key_stays_in_shared_storage_across_uapi() {
+        let (client, server) = UapiServer::new();
+        let (tun, _app_tx, _app_rx) = mock_tun();
+        let (v4, _other_v4) = UdpChannelV4::new_pair(1);
+        let (v6, _other_v6) = UdpChannelV6::new_pair(1);
+        let device = DeviceBuilder::new()
+            .with_udp(UdpChannelFactory::new(
+                Ipv4Addr::LOCALHOST,
+                v4,
+                Ipv6Addr::LOCALHOST,
+                v6,
+            ))
+            .with_ip(tun)
+            .with_private_key(StaticSecret::from([1; 32]))
+            .with_uapi(server)
+            .build()
+            .await
+            .unwrap();
+
+        let peer = PublicKey::from(&StaticSecret::from([2; 32]));
+        let public_hex = KeyBytes(*peer.as_bytes());
+        let key_hex = "a5".repeat(32);
+        let request: Request =
+            format!("set=1\npublic_key={public_hex}\npreshared_key={key_hex}\n\n")
+                .parse()
+                .unwrap();
+        let Request::Set(set) = &request else {
+            panic!("expected a set request");
+        };
+        let Some(SetUnset::Set(key)) = &set.peers[0].peer.preshared_key else {
+            panic!("expected a preshared key");
+        };
+        let original = key.clone();
+        assert!(matches!(
+            client.send(request).await.unwrap(),
+            Response::Set(response) if response.errno == 0
+        ));
+
+        let Response::Get(got) = client.send(Get).await.unwrap() else {
+            panic!("expected a get response");
+        };
+        let Some(SetUnset::Set(key)) = &got.peers[0].peer.preshared_key else {
+            panic!("expected a preshared key");
+        };
+        assert!(std::ptr::eq(key.as_bytes(), original.as_bytes()));
+        drop(original);
+        assert!(
+            got.to_string()
+                .contains(&format!("preshared_key={key_hex}\n"))
+        );
+        assert!(!format!("{got:?}").contains(&key_hex));
+
+        let clear: Request = format!(
+            "set=1\npublic_key={public_hex}\npreshared_key={}\n\n",
+            "00".repeat(32)
+        )
+        .parse()
+        .unwrap();
+        assert!(matches!(
+            client.send(clear).await.unwrap(),
+            Response::Set(response) if response.errno == 0
+        ));
+        let Response::Get(cleared) = client.send(Get).await.unwrap() else {
+            panic!("expected a get response");
+        };
+        assert!(cleared.peers[0].peer.preshared_key.is_none());
+        assert_eq!(key.as_bytes(), &[0xa5; 32]);
+
+        device.stop().await;
+    }
 
     #[test]
     fn rejects_duplicate_peer_public_keys() {
