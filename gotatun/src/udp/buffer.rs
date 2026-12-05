@@ -335,8 +335,9 @@ impl BufferedUdpSend {
         )
     }
 
-    /// A queue without a side socket, with replies-first's `tx` lane as configured (tests).
-    #[cfg(test)]
+    /// A queue without a side socket, with replies-first's `tx` lane as configured (Linux
+    /// tests; the tests that use it are Linux-only).
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn new(capacity: usize, udp_tx: impl UdpSend + 'static) -> Self {
         Self::with_reply_lane(capacity, udp_tx, crate::priority::mode().tx)
     }
