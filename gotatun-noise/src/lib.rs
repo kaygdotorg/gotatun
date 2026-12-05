@@ -1041,9 +1041,14 @@ mod tests {
     /// its key between the parse and the consume step (J1880 review of J1851 experiment 3).
     ///
     /// The receive task reads the device key once, so a key change can land between the two
-    /// steps. The initiation was made for the old key, so the responder must refuse it. If the
-    /// consume step trusted the old state, it would answer an initiation made for a key it no
-    /// longer holds.
+    /// steps. The initiation was made for the old key, so the responder must refuse it.
+    ///
+    /// Two independent checks refuse it: `ValidatedInit::matches` sees the new responder key
+    /// and recomputes (the static key no longer opens), and even reused state would fail at the
+    /// timestamp, whose key comes from `static_shared`, which `set_static_private` recomputes
+    /// with the new key. So this test guards the outcome, not the binding alone: with the
+    /// responder-key half of `matches` removed it still passes (J1880 mutation M2).
+    /// `validated_state_matches_only_its_packet_and_responder_key` guards the binding itself.
     #[test]
     fn validated_state_from_before_a_key_change_is_not_used() {
         let (mut initiator, mut responder, secret, public) = initiator_responder_with_key();
