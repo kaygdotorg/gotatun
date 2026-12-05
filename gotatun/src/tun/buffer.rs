@@ -15,7 +15,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -465,9 +465,42 @@ pub struct BufferedIpRecv<I> {
     mtu: MtuWatcher,
     /// Move replies ahead of bulk data in each batch (#260, J720; see [`crate::priority`]).
     replies_first: bool,
-    /// Signalled whenever this side takes packets, so the read-ahead task can hand a lone
-    /// packet over before it reads the device again (#260, J1851 step a).
-    taken: Arc<Notify>,
+    /// Shared with the read-ahead task for the lone-packet hand-over (#260, J1851 step a).
+    handover: Arc<Handover>,
+}
+
+/// State the consumer shares with the read-ahead task for the lone-packet hand-over
+/// (#260, J1851 step a).
+///
+/// When the consumer is parked on an empty channel, it is idle: a lone packet should be
+/// encrypted and sent before the read-ahead task spends a read that only reports "would
+/// block". So the read-ahead task, after forwarding into a parked consumer, waits for `taken`.
+/// When the consumer is busy (under load) the read-ahead task never waits, so reading and
+/// consuming stay pipelined.
+#[derive(Default)]
+struct Handover {
+    /// Signalled on every take. Never skipped, so a waiting read-ahead task cannot stall; a
+    /// stale permit only ends a later wait early.
+    taken: Notify,
+    /// The consumer is waiting on an empty channel right now.
+    parked: AtomicBool,
+}
+
+/// Marks the consumer parked while it waits on an empty channel. A drop clears the mark, so
+/// a cancelled receive does not leave it set.
+struct Parked<'a>(&'a AtomicBool);
+
+impl<'a> Parked<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl<I: IpRecv> BufferedIpRecv<I> {
@@ -497,33 +530,29 @@ impl<I: IpRecv> BufferedIpRecv<I> {
         let drop_guard = token.clone().drop_guard();
 
         let handover = !crate::diag::NO_TUN_HANDOVER.on();
-        let taken = Arc::new(Notify::new());
-        let handed_over = Arc::clone(&taken);
+        let handover_state = Arc::new(Handover::default());
+        let shared = Arc::clone(&handover_state);
         let task = async move {
             let mut dropped: u64 = 0;
             loop {
                 match inner.recv(&mut pool).await {
                     Ok(packets) => {
-                        // Deliver before draining (#260, J1851 step a). When the channel was
-                        // empty, the outgoing task is (or soon will be) waiting on it, so a
-                        // lone packet should be encrypted and sent before this task spends a
-                        // read that only returns "would block". So this task waits until the
-                        // consumer has taken the packets. The consumer's wake-up of this task
-                        // lands in the worker's free next-task slot, so it runs right after the
-                        // consumer and no other worker is woken. (A plain yield would requeue
-                        // this task and wake a parked worker for it: one futex wake-up and a
-                        // spurious thread wake-up per packet, measured in J1851.) Under load
-                        // the channel is not empty and this task keeps reading without waiting.
-                        let was_empty = tx.capacity() == tx.max_capacity();
+                        // Deliver before draining (#260, J1851 step a; see `Handover`). If the
+                        // consumer is parked, wait until it has taken these packets. Its
+                        // wake-up of this task lands in the worker's free next-task slot, so
+                        // this task runs right after the consumer and no other worker is woken.
+                        // Two rejected variants were measured in J1851: a plain yield wakes a
+                        // parked worker per packet, and waiting whenever the channel was empty
+                        // also waits under load (the consumer empties it on every take), which
+                        // serialised reading and consuming and cut throughput by 13-17 %.
+                        let consumer_parked = handover && shared.parked.load(Ordering::Acquire);
                         for packet in packets {
                             if tx.send(packet).await.is_err() {
                                 return;
                             }
                         }
-                        if handover && was_empty {
-                            // A permit left by an earlier take ends the wait at once; that
-                            // costs one early read, never a stall.
-                            handed_over.notified().await;
+                        if consumer_parked {
+                            shared.taken.notified().await;
                         }
                     }
                     Err(e) => {
@@ -555,7 +584,7 @@ impl<I: IpRecv> BufferedIpRecv<I> {
             _phantom: std::marker::PhantomData,
             mtu,
             replies_first: crate::priority::mode().tun,
-            taken,
+            handover: handover_state,
         }
     }
 }
@@ -578,8 +607,13 @@ impl<I: IpRecv> IpRecv for BufferedIpRecv<I> {
         _pool: &mut PacketBufPool,
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + 'a> {
         let max_n = self.rx.max_capacity();
+        let parked = self
+            .rx
+            .is_empty()
+            .then(|| Parked::new(&self.handover.parked));
         let n = self.rx.recv_many(&mut self.rx_packet_buf, max_n).await;
-        self.taken.notify_one();
+        drop(parked);
+        self.handover.taken.notify_one();
         if n == 0 {
             // Channel is closed
             return Err(io::Error::new(
@@ -900,6 +934,39 @@ mod tests {
             1,
             "the device must not be read again before the consumer has the packet"
         );
+    }
+
+    /// While the consumer is busy (not parked on the channel) the read-ahead task never waits
+    /// for it, so reading stays pipelined under load (#260, J1851 step a).
+    #[tokio::test]
+    async fn read_ahead_does_not_wait_for_a_busy_consumer() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(Mutex::new(Counted {
+            script: Script(VecDeque::from(vec![
+                Ok(vec![packet(64, 1)]),
+                Ok(vec![packet(64, 2)]),
+            ])),
+            reads: Arc::clone(&reads),
+        }));
+        let mut recv =
+            BufferedIpRecv::new(64, PacketBufPool::new(1), inner, CancellationToken::new()).await;
+        // The consumer does not ask yet: both packets are read ahead, and the third read
+        // (which waits forever in the script) has started.
+        for _ in 0..100 {
+            if reads.load(Ordering::SeqCst) == 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        let mut pool = PacketBufPool::new(1);
+        let ids: Vec<u16> = recv
+            .recv(&mut pool)
+            .await
+            .unwrap()
+            .map(|p| packet_id(&p))
+            .collect();
+        assert_eq!(ids, [1, 2]);
     }
 
     /// After a hand-over the read-ahead task keeps reading: the next packet arrives without
