@@ -223,6 +223,34 @@ pub enum Error {
     PipelineFailed(String),
 }
 
+impl Error {
+    /// A copy of this error for the fatal-error channel, which keeps its own value while the
+    /// caller gets the original. Most variants copy exactly; an I/O error keeps its kind and
+    /// message. Errors from other crates that cannot be copied (TUN, DAITA) become
+    /// [`Error::PipelineFailed`] with their message.
+    fn copy_for_report(&self) -> Error {
+        match self {
+            Error::DuplicatePeer => Error::DuplicatePeer,
+            Error::IoError(e) => Error::IoError(io::Error::new(e.kind(), e.to_string())),
+            Error::Bind(e, params) => {
+                Error::Bind(io::Error::new(e.kind(), e.to_string()), params.clone())
+            }
+            Error::PeerNotFound => Error::PeerNotFound,
+            Error::NoEndpoint => Error::NoEndpoint,
+            Error::NotConnected => Error::NotConnected,
+            Error::TaskPanicked { task, message } => Error::TaskPanicked {
+                task,
+                message: message.clone(),
+            },
+            Error::PipelineFailed(message) => Error::PipelineFailed(message.clone()),
+            #[cfg(feature = "tun")]
+            Error::TunDevice(_) => Error::PipelineFailed(self.to_string()),
+            #[cfg(feature = "daita")]
+            Error::DaitaHooks(_) => Error::PipelineFailed(self.to_string()),
+        }
+    }
+}
+
 /// Run one packet or timer task, turning a panic into [`Error::TaskPanicked`].
 ///
 /// Without this, a panicking task ends quietly: `Task` only logs it, and the device stays "up"
@@ -1188,22 +1216,19 @@ impl<T: DeviceTransports> Connection<T> {
             conn.stop().await;
         }
 
-        let (udp_tx, udp_rx) = match device.open_listen_socket().await {
-            Ok(pair) => pair,
+        match Self::start(&mut device, idle_wake, pool).await {
+            Ok(connection) => {
+                debug_assert!(device.connection.is_none());
+                device.connection = Some(connection);
+                Ok(())
+            }
             Err(error) => {
                 // The old connection is gone and the new state (a new key, for example) has no
-                // socket, so the device is down. Report it as a fatal error too, so an owner
-                // that waits on `Device::wait` rebuilds the device from the configuration it
-                // trusts instead of believing the old state is still live (#260, J1894 F3).
-                let fatal = match &error {
-                    Error::Bind(source, params) => Error::Bind(
-                        io::Error::new(source.kind(), source.to_string()),
-                        params.clone(),
-                    ),
-                    other => {
-                        Error::Bind(io::Error::other(other.to_string()), device.listen_params())
-                    }
-                };
+                // connection, so the device is down. Report it as a fatal error too, so an
+                // owner that waits on `Device::wait` rebuilds the device from the
+                // configuration it trusts instead of believing the old state is still live
+                // (#260, J1894 F3). The caller still gets the error itself.
+                let fatal = error.copy_for_report();
                 device.fatal_error.send_if_modified(|slot| {
                     let first = slot.is_none();
                     if first {
@@ -1211,9 +1236,20 @@ impl<T: DeviceTransports> Connection<T> {
                     }
                     first
                 });
-                return Err(error);
+                Err(error)
             }
-        };
+        }
+    }
+
+    /// Bind the socket and start the packet and timer tasks of a new connection for the
+    /// current `device` state. Every failure returns before a connection exists; the caller,
+    /// [`Self::set_up`], reports it.
+    async fn start(
+        device: &mut DeviceState<T>,
+        idle_wake: Arc<tokio::sync::Notify>,
+        pool: PacketBufPool,
+    ) -> Result<Self, Error> {
+        let (udp_tx, udp_rx) = device.open_listen_socket().await?;
 
         // Remember the bound port in case it was 0
         if let Some(addr) = udp_tx.local_addr()? {
@@ -1385,17 +1421,14 @@ impl<T: DeviceTransports> Connection<T> {
         let incoming_task = RECEIVE_TASK.scope((), incoming_task);
         let incoming = Task::spawn("handle_incoming", incoming_task);
 
-        debug_assert!(device.connection.is_none());
-        device.connection = Some(Connection {
+        Ok(Connection {
             udp: udp_tx,
             crypto_workers,
             incoming,
             timers,
             outgoing,
             udp_tasks,
-        });
-
-        Ok(())
+        })
     }
 }
 
