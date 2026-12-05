@@ -2719,7 +2719,9 @@ impl<T: DeviceTransports> DeviceState<T> {
 
                 // An initiation's first half (one X25519 exchange and the static-key decryption)
                 // is computed here to find its peer and handed to that peer's consume step, so it
-                // is not computed twice (#260, J1851 experiment 3). It lives for this packet only.
+                // is not computed twice (#260, J1851 experiment 3). It lives for this packet only:
+                // the consume step borrows it, and it is dropped (and so wiped in place) right
+                // after that step or at the end of this iteration (J1880 F1).
                 let mut validated_init = None;
                 let peer = match &parsed_packet {
                     WgKind::HandshakeInit(p) => {
@@ -2847,8 +2849,9 @@ impl<T: DeviceTransports> DeviceState<T> {
                         let result = peer.handle_incoming_packet_validated(
                             packet,
                             addr,
-                            validated_init.take(),
+                            validated_init.as_ref(),
                         );
+                        drop(validated_init.take());
                         match result {
                             TunnResult::Done | TunnResult::Err(_) => {
                                 drop(peer);

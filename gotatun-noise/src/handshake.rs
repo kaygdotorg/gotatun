@@ -476,8 +476,9 @@ pub fn parse_handshake_anon(
 /// static public key are byte-for-byte the ones it was made from; otherwise it recomputes
 /// everything, as without it. Every later check is unchanged: the decrypted static key must
 /// equal the peer's, the timestamp must open and be newer than the last one (replay), and the
-/// MAC and cookie checks ran before the parse. It is never stored past one packet, and its
-/// secret-derived parts are wiped on drop.
+/// MAC and cookie checks ran before the parse. It is never stored past one packet, it is only
+/// lent to the consume step (never moved, so no unwiped copy is left behind), and its
+/// secret-derived parts are wiped when its owner drops it.
 pub struct ValidatedInit {
     first: InitFirstHalf,
     responder_static_public: [u8; KEY_LEN],
@@ -665,28 +666,37 @@ impl Handshake {
 
     /// Consume an initiation, reusing its validated first half when it belongs to this exact
     /// packet and responder key (see [`ValidatedInit`]); otherwise recompute it.
+    ///
+    /// `validated` is borrowed, never moved: a move would leave the old bytes of the secret
+    /// state behind, where no drop wipes them. The owner drops it, and so wipes it in place
+    /// (J1880 F1). A recomputed half is wiped when this function returns.
     pub(super) fn receive_handshake_initialization_validated(
         &mut self,
         packet: Packet<WgHandshakeInit>,
-        validated: Option<ValidatedInit>,
+        validated: Option<&ValidatedInit>,
     ) -> Result<(Packet<WgHandshakeResp>, Session), WireGuardError> {
         // msg.sender_index = little_endian(initiator.sender_index)
         let peer_index = packet.sender_idx;
+        let recomputed;
         let first = match validated {
             Some(validated) if validated.matches(&self.params.static_public, &packet) => {
-                validated.first
+                &validated.first
             }
-            _ => init_first_half(
-                &self.params.static_private,
-                &self.params.static_public,
-                &packet,
-            )?,
+            _ => {
+                recomputed = init_first_half(
+                    &self.params.static_private,
+                    &self.params.static_public,
+                    &packet,
+                )?;
+                &recomputed
+            }
         };
+        // The working copies continue the handshake below, as the chaining key and hash always
+        // did before this reuse existed.
         let mut chaining_key = first.chaining_key;
         let mut hash = first.hash;
         let peer_ephemeral_public = first.peer_ephemeral_public;
         let peer_static_public_decrypted = first.peer_static_public;
-        drop(first);
 
         if !constant_time_eq_n(
             self.params.peer_static_public.as_bytes(),
