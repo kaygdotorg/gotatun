@@ -119,6 +119,10 @@ pcap = ["dep:pcap-file"]
 # `default-features = false` to avoid also pulling in `aws-lc-rs`,
 # which would otherwise be compiled and linked unused.
 ring = ["gotatun-crypto/ring", "gotatun-noise/ring"]
+# Use the pure-Rust `chacha20poly1305` crate as the AEAD backend, for
+# targets where neither C backend builds. Combine with
+# `default-features = false`.
+rustcrypto = ["gotatun-crypto/rustcrypto", "gotatun-noise/rustcrypto"]
 socket = ["dep:socket2", "tokio/net"]
 tun = ["dep:tun", "dep:wintun-bindings", "tokio/net"]
 # UDP GRO appears to be broken on Windows.

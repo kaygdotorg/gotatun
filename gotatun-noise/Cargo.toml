@@ -27,6 +27,9 @@ aws-lc-rs = ["gotatun-crypto/aws-lc-rs"]
 # `default-features = false` to avoid also pulling in `aws-lc-rs`,
 # which would otherwise be compiled and linked unused.
 ring = ["gotatun-crypto/ring"]
+# Use the pure-Rust `chacha20poly1305` crate as the AEAD backend. Browser
+# WebAssembly selects it automatically, since neither C backend builds there.
+rustcrypto = ["gotatun-crypto/rustcrypto"]
 
 [dependencies]
 aead = { workspace = true }
@@ -53,7 +56,7 @@ gotatun-crypto.workspace = true
 portable-atomic = { workspace = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-gotatun-crypto = { workspace = true, default-features = false, features = ["ring"] }
+gotatun-crypto = { workspace = true, default-features = false, features = ["rustcrypto"] }
 web-time = { workspace = true }
 
 [target."cfg(unix)".dependencies]

@@ -9,18 +9,16 @@
 //   Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 //
 // SPDX-License-Identifier: MPL-2.0
-//! Benchmarks the configured GotaTun AEAD backend (`ring` or `aws-lc-rs`,
-//! both wrapping a hardware-accelerated C implementation) against the
-//! pure-Rust [`chacha20poly1305`] crate on the same workload, to track the
-//! gap between our production backend and a portable software fallback.
+//! Benchmarks the configured GotaTun AEAD backend (`aws-lc-rs` or `ring`,
+//! both wrapping a hardware-accelerated C implementation, or the pure-Rust
+//! `rustcrypto` backend) against the [`chacha20poly1305`] crate used
+//! directly on the same workload, to track the gap between the production
+//! backend and a portable software fallback.
 
 use aead::{AeadInOut, KeyInit, inout::InOutBuf};
-#[cfg(feature = "aws-lc-rs")]
-use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use criterion::{BenchmarkId, Criterion, Throughput};
+use gotatun_crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use rand::{TryRngCore, rngs::OsRng};
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 
 /// Name of the configured GotaTun AEAD backend, used as the benchmark id.
 /// Mirrors the precedence used by the `gotatun::crypto` module.
@@ -28,12 +26,16 @@ use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 const BACKEND_NAME: &str = "aws_lc_rs";
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 const BACKEND_NAME: &str = "ring";
+#[cfg(all(
+    feature = "rustcrypto",
+    not(any(feature = "ring", feature = "aws-lc-rs"))
+))]
+const BACKEND_NAME: &str = "rustcrypto";
 
 /// Name of the pure-Rust comparison AEAD implementation.
 const PURE_RUST_NAME: &str = "chacha20poly1305_crate";
 
-/// Encrypt `buf` in place using the GotaTun-configured AEAD backend
-/// (`ring` or `aws-lc-rs`).
+/// Encrypt `buf` in place using the GotaTun-configured AEAD backend.
 fn chacha20poly1305_backend(key_bytes: &[u8], buf: &mut [u8]) {
     let len = buf.len();
     let n = len - 16;
