@@ -55,6 +55,10 @@ pub(crate) static FORCE_WORKERS: Switch = Switch::new("GOTATUN_DIAG_FORCE_WORKER
 /// Write TUN packets one at a time instead of in batches.
 pub(crate) static TUN_SINGLE_SENDS: Switch = Switch::new("GOTATUN_DIAG_TUN_SINGLE_SENDS");
 
+/// Turn off direct TUN delivery of a lone packet, so every packet takes the buffered writer task
+/// (#260, J1851 experiment 4; for A/B runs on one binary).
+pub(crate) static NO_DIRECT_TUN: Switch = Switch::new("GOTATUN_DIAG_NO_DIRECT_TUN");
+
 /// Send UDP datagrams one at a time instead of in batches.
 pub(crate) static UDP_SINGLE_SENDS: Switch = Switch::new("GOTATUN_DIAG_UDP_SINGLE_SENDS");
 

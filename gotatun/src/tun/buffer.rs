@@ -25,8 +25,9 @@ use crate::{
     task::Task,
     tun::{IpRecv, IpSend, MtuWatcher, is_fatal_tun_error},
 };
+use futures::{FutureExt as _, future::BoxFuture};
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -65,8 +66,32 @@ pub struct BufferedIpSend {
     /// Bounds queued and in-service packets when one channel message carries a run.
     packet_slots: Arc<Semaphore>,
     packet_capacity: usize,
+    /// Writes one packet straight to the device when nothing is queued (see [`DirectSend`]).
+    direct: DirectSend,
     _task: Arc<Task>,
 }
+
+/// Direct TUN delivery for one packet when the buffer is empty (#260, J1851 experiment 4).
+///
+/// A lone packet sent through the channel waits for the writer task to wake, often on another
+/// runtime thread, before its `write`. When no packet is queued or being written, the caller can
+/// write it itself and skip that handoff. The closure returns the write future only if it took
+/// the device lock without waiting; otherwise it hands the packet back for the channel.
+///
+/// The sender polls that write once. A write that cannot finish at once (the device is
+/// backpressured) moves, still holding the device lock, to a task of its own, so the sender
+/// never waits on the device: a full TUN still stalls only TUN writes, never the receive task.
+/// Later packets queue for the writer task, which takes the device lock only after that write.
+/// (Handing the write to the writer task through the channel instead could deadlock: a packet
+/// queued ahead of it would make the writer wait for a lock that only the queued write frees.)
+///
+/// Order is kept: the caller checks that every packet slot is free (nothing queued, nothing in
+/// service) and then takes the device lock, which the writer task holds for each write. A packet
+/// queued by another sender while a direct write runs is written after it, as it would be had
+/// the direct packet gone through the channel first. Runs ([`IpSend::send_many`]) always use
+/// the channel, so bursts keep their merged GSO writes.
+type DirectSend =
+    Arc<dyn Fn(Packet<Ip>) -> Result<BoxFuture<'static, io::Result<()>>, Packet<Ip>> + Send + Sync>;
 
 /// A single packet or an ordered run crossing the buffered TUN boundary.
 /// A batch id is present only for opt-in send-queue diagnostics.
@@ -90,12 +115,38 @@ impl BufferedIpSend {
 
         let drop_guard = token.clone().drop_guard();
 
+        // The device, once the writer task holds it for its lifetime. Each write (by the task or
+        // a direct sender) takes this inner lock, so the two never write at the same time.
+        let device: Arc<Mutex<Option<OwnedMutexGuard<I>>>> = Arc::new(Mutex::new(None));
+        let refused = Arc::new(AtomicU64::new(0));
+        let direct: DirectSend = {
+            let device = Arc::clone(&device);
+            let refused = Arc::clone(&refused);
+            Arc::new(move |packet| {
+                let Ok(mut held) = Arc::clone(&device).try_lock_owned() else {
+                    return Err(packet);
+                };
+                if held.is_none() {
+                    return Err(packet);
+                }
+                let refused = Arc::clone(&refused);
+                Ok(async move {
+                    let inner = held
+                        .as_mut()
+                        .expect("checked above, while holding the lock");
+                    let result = inner.send(packet).await;
+                    note_refused(result, &refused, 1)
+                }
+                .boxed())
+            })
+        };
+
         let task = async move {
-            let mut inner = timeout(Duration::from_secs(5), inner.lock())
+            let owned = timeout(Duration::from_secs(5), inner.lock_owned())
                 .await
                 .expect("Deadlock on IpSend. There must be no more than one IpSend active at any given time.");
+            *device.lock().await = Some(owned);
 
-            let mut refused: u64 = 0;
             // A message taken off the channel while merging that could not join the run.
             let mut held: Option<BufferedIpMessage> = None;
             loop {
@@ -112,6 +163,10 @@ impl BufferedIpSend {
                 } else {
                     merge_queued(message, &mut rx, &mut held)
                 };
+                let mut held_device = device.lock().await;
+                let inner = held_device
+                    .as_mut()
+                    .expect("the writer task stored the device before its first message");
                 let (result, refused_packets) = match message {
                     BufferedIpMessage::Single(packet, _permit) => {
                         if diagnostic {
@@ -147,18 +202,9 @@ impl BufferedIpSend {
                         result.is_ok()
                     );
                 }
-                if let Err(e) = result {
-                    if is_fatal_tun_error(&e) {
-                        tracing::error!("TUN device was deleted: {e}");
-                        break;
-                    }
-                    // The device refused this packet or run; the next send may be fine.
-                    refused = refused.saturating_add(refused_packets);
-                    if refused.is_power_of_two() {
-                        tracing::warn!(
-                            "Dropped IP packet(s) the TUN device refused ({refused} so far): {e}"
-                        );
-                    }
+                drop(held_device);
+                if note_refused(result, &refused, refused_packets).is_err() {
+                    break;
                 }
             }
 
@@ -173,9 +219,31 @@ impl BufferedIpSend {
             tx,
             packet_slots,
             packet_capacity: capacity,
+            direct,
             _task: Arc::new(task),
         }
     }
+}
+
+/// Count a refused TUN write and warn on powers of two; pass a fatal error (device gone) on.
+///
+/// A refused packet or run is dropped and the next write may succeed, so it is not an error
+/// for the sender.
+fn note_refused(result: io::Result<()>, refused: &AtomicU64, packets: u64) -> io::Result<()> {
+    let Err(e) = result else {
+        return Ok(());
+    };
+    if is_fatal_tun_error(&e) {
+        tracing::error!("TUN device was deleted: {e}");
+        return Err(e);
+    }
+    let total = refused
+        .fetch_add(packets, Ordering::Relaxed)
+        .saturating_add(packets);
+    if total.is_power_of_two() {
+        tracing::warn!("Dropped IP packet(s) the TUN device refused ({total} so far): {e}");
+    }
+    Ok(())
 }
 
 /// Most packets one merged TUN write run may hold. Several of the adapter's largest frames
@@ -252,6 +320,33 @@ impl BufferedIpSend {
 impl IpSend for BufferedIpSend {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
         let diagnostic = crate::diag::PIPELINE.on();
+        // Nothing queued and nothing being written: write it here (see `DirectSend`).
+        let packet = if !diagnostic
+            && !crate::diag::NO_DIRECT_TUN.on()
+            && self.packet_slots.available_permits() == self.packet_capacity
+        {
+            match (self.direct)(packet) {
+                Ok(mut write) => {
+                    if let Some(result) = (&mut write).now_or_never() {
+                        return result;
+                    }
+                    // Backpressured: finish it on its own task (see `DirectSend`). It holds
+                    // one queue slot meanwhile, so the buffer's packet bound stays exact. All
+                    // slots were free a moment ago; if a racing sender took the last one, the
+                    // write goes on without a slot. A fatal error there also ends the writer
+                    // task's next write.
+                    let slot = Arc::clone(&self.packet_slots).try_acquire_owned().ok();
+                    tokio::spawn(async move {
+                        let _ = write.await;
+                        drop(slot);
+                    });
+                    return Ok(());
+                }
+                Err(packet) => packet,
+            }
+        } else {
+            packet
+        };
         if diagnostic {
             eprintln!(
                 "pipeline stage=tun_buffer_permit_wait packets=1 available={} mode=single",
@@ -671,13 +766,61 @@ mod tests {
         }
 
         tokio::time::timeout(wait, started_rx.recv()).await.unwrap();
-        send.send(packet(64, 6)).await.unwrap();
+        // With nothing queued, the lone packet is written by the caller itself (J1851
+        // experiment 4), so its send waits for the gated write.
+        let mut lone = send.clone();
+        let lone = tokio::spawn(async move { lone.send(packet(64, 6)).await });
+        tokio::time::timeout(wait, started_rx.recv()).await.unwrap();
         gate.add_permits(1);
         let ids = tokio::time::timeout(wait, writes_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(ids, [6], "a lone packet goes alone");
+        lone.await.unwrap().unwrap();
+    }
+
+    /// A lone packet with nothing queued is written by the sender, without the writer task
+    /// (J1851 experiment 4). When that write cannot finish at once, the sender returns at once
+    /// and the write keeps one queue slot; a packet sent meanwhile goes through the channel and
+    /// is written after it, so order holds.
+    #[tokio::test]
+    async fn lone_packet_is_written_directly_and_keeps_order() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (writes_tx, mut writes_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(Mutex::new(GatedIpSend {
+            gate: Arc::clone(&gate),
+            started: started_tx,
+            writes: writes_tx,
+        }));
+        let send = BufferedIpSend::new(16, inner, CancellationToken::new());
+        let wait = Duration::from_secs(1);
+        // Let the writer task take the device before the first direct attempt. A ready probe's
+        // write future is dropped unpolled, so it writes nothing and frees the device again.
+        while send.direct.as_ref()(packet(64, 0)).is_err() {
+            tokio::task::yield_now().await;
+        }
+
+        let mut first = send.clone();
+        let first = tokio::spawn(async move { first.send(packet(64, 1)).await });
+        tokio::time::timeout(wait, started_rx.recv()).await.unwrap();
+        assert_eq!(
+            send.packet_slots.available_permits(),
+            15,
+            "the backpressured direct write holds one queue slot"
+        );
+        let mut second = send.clone();
+        second.send(packet(64, 2)).await.unwrap();
+        gate.add_permits(2);
+        for expected in [[1], [2]] {
+            let ids = tokio::time::timeout(wait, writes_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ids, expected);
+        }
+        first.await.unwrap().unwrap();
     }
 
     async fn scripted_recv(script: Vec<io::Result<Vec<Packet<Ip>>>>) -> BufferedIpRecv<Script> {
