@@ -1156,10 +1156,10 @@ pub(crate) struct Connection<T: DeviceTransports> {
     outgoing: Task,
 
     /// The buffered UDP tasks, which own the socket (the send task, and on platforms other
-    /// than Linux also the receive task). Dropping their last
-    /// handle only aborts them, and the runtime may drop the socket later on another worker,
-    /// so [`Self::stop`] stops them itself: a rebind on the same port right after the stop (a
-    /// key-only change) then finds the port free.
+    /// than Linux also the receive task). Dropping their last handle only aborts them, and the
+    /// runtime may drop the socket later on another worker, so [`Self::stop`] stops them
+    /// itself: a rebind on the same port right after the stop (a key-only change) then finds
+    /// the port free (#260, J1880 side finding).
     udp_tasks: Vec<Arc<Task>>,
 }
 
@@ -1231,7 +1231,6 @@ impl<T: DeviceTransports> Connection<T> {
             udp_tx.clone(),
             side_udp_tx,
         );
-
         #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut udp_tasks = vec![buffered_udp_tx.send_task()];
 
@@ -3346,9 +3345,9 @@ impl<T: DeviceTransports> Connection<T> {
         join!(incoming.stop(), timers.stop(), outgoing.stop(),);
         crypto_workers.stop().await;
         // The packet tasks held the other handles on the buffered UDP tasks, and stopping them
-        // dropped those, so these are the last ones. DAITA hooks keep a send handle until the
-        // next set-up replaces them; then the task is left to the runtime as before. Stopping
-        // them here closes the socket before this returns.
+        // dropped those, so these are the last ones (DAITA hooks, which keep a send handle in
+        // the peer until the next set-up replaces them, are the exception and leave the task
+        // to the runtime). Stopping them here closes the socket before this returns.
         for task in udp_tasks {
             Task::stop_shared(task).await;
         }

@@ -2409,8 +2409,8 @@ async fn dynamically_added_peer_with_keepalive_always_initiates_handshake() {
 }
 
 /// Stopping the connection closes its UDP socket before `suspend` returns, so the port can be
-/// bound again at once. A key-only reconfiguration rebinds the same port right after the stop,
-/// and failed with "Address already in use" while the old socket was still being released.
+/// bound again at once (#260, J1880 side finding: a key-only UAPI change rebinds the same port
+/// right after the stop and failed with "Address already in use").
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_connection_has_closed_its_socket() {
     use crate::device::{DeviceBuilder, Peer};
@@ -2432,7 +2432,7 @@ async fn stopped_connection_has_closed_its_socket() {
         // run on a worker while other workers may still be cancelling dropped tasks.
         let device = tokio::spawn(async move {
             device.suspend().await;
-            if let Err(e) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
+            if let Err(e) = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)) {
                 panic!("round {round}: port {port} still held after suspend: {e}");
             }
             device
@@ -2443,7 +2443,9 @@ async fn stopped_connection_has_closed_its_socket() {
     }
 }
 
-/// A key-only change rebuilds the connection on the same port, and must succeed every time.
+/// A key-only change rebuilds the connection on the same port, and must succeed every time
+/// (#260, J1880 side finding: on a runtime worker, as in the UAPI handler, the rebind failed
+/// with "Address already in use" because the old socket was still being released).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_only_change_rebinds_same_port() {
     use crate::device::{DeviceBuilder, Peer};
