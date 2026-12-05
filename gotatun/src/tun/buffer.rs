@@ -202,12 +202,18 @@ impl<I: IpRecv> IpRecv for BufferedIpRecv<I> {
 }
 
 /// Checks if an I/O error indicates the TUN device has been deleted or is unusable.
+///
+/// `InvalidData` and `InvalidInput` are not fatal: they describe one frame (a header the reader
+/// refuses to decode, or a packet the device refuses to take), and the next frame may be fine.
 fn is_fatal_tun_error(err: &io::Error) -> bool {
+    // A closed descriptor means the device is gone on every Unix, including macOS's utun.
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+
     #[cfg(target_os = "linux")]
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::EBADF) | Some(libc::EBADFD) | Some(libc::ENODEV)
-    ) {
+    if matches!(err.raw_os_error(), Some(libc::EBADFD) | Some(libc::ENODEV)) {
         return true;
     }
 
@@ -235,10 +241,94 @@ fn is_fatal_tun_error(err: &io::Error) -> bool {
 
     matches!(
         err.kind(),
-        io::ErrorKind::NotFound
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::InvalidData
-            | io::ErrorKind::InvalidInput
+        io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BufferedIpRecv;
+    use crate::{
+        packet::{Ip, Packet, PacketBufPool},
+        tun::{IpRecv, MtuWatcher},
+    };
+    use bytes::BytesMut;
+    use std::{collections::VecDeque, io, sync::Arc, time::Duration};
+    use tokio::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+    use zerocopy::IntoBytes;
+
+    /// An [`IpRecv`] that returns scripted results, then waits forever.
+    struct Script(VecDeque<io::Result<Vec<Packet<Ip>>>>);
+
+    impl IpRecv for Script {
+        async fn recv<'a>(
+            &'a mut self,
+            _pool: &mut PacketBufPool,
+        ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
+            match self.0.pop_front() {
+                Some(result) => result.map(Vec::into_iter),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn mtu(&self) -> MtuWatcher {
+            MtuWatcher::new(1420)
+        }
+    }
+
+    /// An IPv4 packet of `len` bytes, tagged with `id` in its identification field.
+    fn packet(len: usize, id: u16) -> Packet<Ip> {
+        let mut bytes = BytesMut::zeroed(len);
+        bytes[0] = 0x45;
+        bytes[4..6].copy_from_slice(&id.to_be_bytes());
+        Packet::from_bytes(bytes).try_into_ip().unwrap()
+    }
+
+    async fn scripted_recv(script: Vec<io::Result<Vec<Packet<Ip>>>>) -> BufferedIpRecv<Script> {
+        let inner = Arc::new(Mutex::new(Script(VecDeque::from(script))));
+        BufferedIpRecv::new(64, PacketBufPool::new(1), inner, CancellationToken::new()).await
+    }
+
+    /// A frame the TUN reader refuses is dropped, and the next frame still arrives.
+    #[tokio::test]
+    async fn bad_frame_does_not_stop_the_reader() {
+        let mut recv = scripted_recv(vec![
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid IPv6 extension header length",
+            )),
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "bad frame")),
+            Ok(vec![packet(1400, 7)]),
+        ])
+        .await;
+        let mut pool = PacketBufPool::new(1);
+
+        let ids: Vec<u16> = tokio::time::timeout(Duration::from_secs(5), recv.recv(&mut pool))
+            .await
+            .expect("the valid frame must arrive")
+            .expect("a bad frame must not stop the reader")
+            .map(|p| {
+                let bytes = p.as_bytes();
+                u16::from_be_bytes([bytes[4], bytes[5]])
+            })
+            .collect();
+        assert_eq!(ids, [7]);
+    }
+
+    /// A closed TUN descriptor still stops the reader, on every Unix.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_descriptor_stops_the_reader() {
+        let mut recv = scripted_recv(vec![Err(io::Error::from_raw_os_error(libc::EBADF))]).await;
+        let mut pool = PacketBufPool::new(1);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), recv.recv(&mut pool))
+            .await
+            .expect("the reader must stop promptly");
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+    }
 }
