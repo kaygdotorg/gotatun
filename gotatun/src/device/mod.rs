@@ -76,7 +76,7 @@ use tokio::sync::RwLock;
 use tokio::sync::{Mutex, MutexGuard, watch};
 use tracing::{Level, instrument};
 
-use crate::noise::handshake::parse_handshake_anon;
+use crate::noise::handshake::parse_handshake_anon_validated;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::{PreparedDecryption, PreparedOutgoing, Tunn, TunnResult};
 use crate::packet::{PacketBufPool, WgKind};
@@ -2730,13 +2730,22 @@ impl<T: DeviceTransports> DeviceState<T> {
                     return Ok(());
                 }
 
+                // An initiation's first half (one X25519 exchange and the static-key decryption)
+                // is computed here to find its peer and handed to that peer's consume step, so it
+                // is not computed twice (#260, J1851 experiment 3). It lives for this packet only.
+                let mut validated_init = None;
                 let peer = match &parsed_packet {
-                    WgKind::HandshakeInit(p) => parse_handshake_anon(&private_key, &public_key, p)
-                        .ok()
-                        .and_then(|hh| {
-                            packet_lookup
-                                .peer_by_key(&x25519::PublicKey::from(hh.peer_static_public))
-                        }),
+                    WgKind::HandshakeInit(p) => {
+                        parse_handshake_anon_validated(&private_key, &public_key, p)
+                            .ok()
+                            .and_then(|validated| {
+                                let peer = packet_lookup.peer_by_key(&x25519::PublicKey::from(
+                                    validated.peer_static_public(),
+                                ));
+                                validated_init = Some(validated);
+                                peer
+                            })
+                    }
                     WgKind::HandshakeResp(p) => packet_lookup.peer_by_index(p.receiver_idx.get()),
                     WgKind::CookieReply(p) => packet_lookup.peer_by_index(p.receiver_idx.get()),
                     WgKind::Data(p) => packet_lookup.peer_by_index(p.header.receiver_idx.get()),
@@ -2848,7 +2857,11 @@ impl<T: DeviceTransports> DeviceState<T> {
                             continue;
                         }
                         let peer_endpoint = peer.endpoint().addr;
-                        let result = peer.handle_incoming_packet(packet, addr);
+                        let result = peer.handle_incoming_packet_validated(
+                            packet,
+                            addr,
+                            validated_init.take(),
+                        );
                         match result {
                             TunnResult::Done | TunnResult::Err(_) => {
                                 drop(peer);
