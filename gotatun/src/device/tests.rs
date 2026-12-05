@@ -2407,3 +2407,71 @@ async fn dynamically_added_peer_with_keepalive_always_initiates_handshake() {
 
     device.stop().await;
 }
+
+/// Stopping the connection closes its UDP socket before `suspend` returns, so the port can be
+/// bound again at once (#260, J1880 side finding: a key-only UAPI change rebinds the same port
+/// right after the stop and failed with "Address already in use").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_connection_has_closed_its_socket() {
+    use crate::device::{DeviceBuilder, Peer};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+
+    for round in 0..20 {
+        let (tun, _app_tx, _app_rx) = mock::mock_tun();
+        let device = DeviceBuilder::new()
+            .with_private_key(StaticSecret::random())
+            .with_ip(tun)
+            .with_default_udp()
+            .with_listen_port(0)
+            .with_peer(Peer::new(PublicKey::from(&StaticSecret::random())))
+            .build()
+            .await
+            .expect("create device");
+        let port = device.read(async |d| d.listen_port()).await;
+        // Run on a runtime worker, as the UAPI handler does: the stop and the next bind then
+        // run on a worker while other workers may still be cancelling dropped tasks.
+        let device = tokio::spawn(async move {
+            device.suspend().await;
+            if let Err(e) = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)) {
+                panic!("round {round}: port {port} still held after suspend: {e}");
+            }
+            device
+        })
+        .await
+        .expect("suspend and bind");
+        device.stop().await;
+    }
+}
+
+/// A key-only change rebuilds the connection on the same port, and must succeed every time
+/// (#260, J1880 side finding: on a runtime worker, as in the UAPI handler, the rebind failed
+/// with "Address already in use" because the old socket was still being released).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_only_change_rebinds_same_port() {
+    use crate::device::{DeviceBuilder, Peer};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+
+    let (tun, _app_tx, _app_rx) = mock::mock_tun();
+    let device = DeviceBuilder::new()
+        .with_private_key(StaticSecret::random())
+        .with_ip(tun)
+        .with_default_udp()
+        .with_listen_port(0)
+        .with_peer(Peer::new(PublicKey::from(&StaticSecret::random())))
+        .build()
+        .await
+        .expect("create device");
+    let port = device.read(async |d| d.listen_port()).await;
+    let device = tokio::spawn(async move {
+        for round in 0..20 {
+            if let Err(e) = device.set_private_key(StaticSecret::random()).await {
+                panic!("round {round}: key-only change failed: {e:?}");
+            }
+            assert_eq!(port, device.read(async |d| d.listen_port()).await);
+        }
+        device
+    })
+    .await
+    .expect("key-only changes");
+    device.stop().await;
+}
