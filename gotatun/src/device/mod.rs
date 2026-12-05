@@ -1154,6 +1154,13 @@ pub(crate) struct Connection<T: DeviceTransports> {
 
     /// The task that reads traffic from the TUN device.
     outgoing: Task,
+
+    /// The buffered UDP tasks, which own the socket (the send task, and on platforms other
+    /// than Linux also the receive task). Dropping their last handle only aborts them, and the
+    /// runtime may drop the socket later on another worker, so [`Self::stop`] stops them
+    /// itself: a rebind on the same port right after the stop (a key-only change) then finds
+    /// the port free (#260, J1880 side finding).
+    udp_tasks: Vec<Arc<Task>>,
 }
 
 impl<T: DeviceTransports> Connection<T> {
@@ -1224,6 +1231,8 @@ impl<T: DeviceTransports> Connection<T> {
             udp_tx.clone(),
             side_udp_tx,
         );
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
+        let mut udp_tasks = vec![buffered_udp_tx.send_task()];
 
         // Linux sockets already return recvmmsg/GRO batches here. Avoid queueing them across a
         // second worker handoff before packet processing.
@@ -1235,6 +1244,8 @@ impl<T: DeviceTransports> Connection<T> {
             crate::udp::side_recv::WithSide::new(udp_rx, side_udp_rx),
             pool.clone(),
         );
+        #[cfg(not(target_os = "linux"))]
+        udp_tasks.push(incoming_udp_rx.recv_task());
 
         crate::diag::spawn_queue_sampler(vec![
             ("out_tun", buffered_ip_rx.depth_probe()),
@@ -1356,6 +1367,7 @@ impl<T: DeviceTransports> Connection<T> {
             incoming,
             timers,
             outgoing,
+            udp_tasks,
         });
 
         Ok(())
@@ -3326,11 +3338,19 @@ impl<T: DeviceTransports> Connection<T> {
             incoming,
             timers,
             outgoing,
+            udp_tasks,
         } = self;
         drop(udp);
 
         join!(incoming.stop(), timers.stop(), outgoing.stop(),);
         crypto_workers.stop().await;
+        // The packet tasks held the other handles on the buffered UDP tasks, and stopping them
+        // dropped those, so these are the last ones (DAITA hooks, which keep a send handle in
+        // the peer until the next set-up replaces them, are the exception and leave the task
+        // to the runtime). Stopping them here closes the socket before this returns.
+        for task in udp_tasks {
+            Task::stop_shared(task).await;
+        }
     }
 }
 

@@ -13,6 +13,8 @@
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+#[cfg(feature = "device")]
+use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 /// Best-effort text of a panic payload, for logs and fatal device errors.
@@ -96,6 +98,30 @@ impl Task {
                 _ => {
                     tracing::trace!("stopped task {}", self.name);
                 }
+            }
+        }
+    }
+}
+
+impl Task {
+    /// Stop a task that clones share through an [`Arc`], once the caller holds the last
+    /// reference: abort it and wait until its future is dropped, so everything the future
+    /// owns (a socket, for example) is released when this returns.
+    ///
+    /// Dropping a [`Task`] only aborts it, and the runtime drops the future later, possibly on
+    /// another worker. Use this where the release must be complete before the next step. When
+    /// someone else still holds a reference, the task is left to that holder and this returns
+    /// `false`.
+    #[cfg(feature = "device")]
+    pub async fn stop_shared(task: Arc<Task>) -> bool {
+        match Arc::try_unwrap(task) {
+            Ok(task) => {
+                task.stop().await;
+                true
+            }
+            Err(shared) => {
+                tracing::debug!("task {} is still shared; left running", shared.name);
+                false
             }
         }
     }
