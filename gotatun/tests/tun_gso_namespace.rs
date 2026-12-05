@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use gotatun::x25519::{PublicKey, StaticSecret};
 use gotatun::{device::DeviceBuilder, device::Peer};
 use ipnetwork::Ipv4Network;
 use tokio::{
@@ -23,7 +24,6 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream},
     time::timeout,
 };
-use gotatun::x25519::{PublicKey, StaticSecret};
 
 /// Name used by the test harness when it starts another copy of this test binary.
 const TEST_NAME: &str = "real_tcp_udp_namespace_through_tunnel";

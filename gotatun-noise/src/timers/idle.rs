@@ -90,10 +90,10 @@ impl<R: rand10::Rng + Send> Tunn<R> {
 #[cfg(all(test, feature = "mock_instant"))]
 mod tests {
     use super::*;
-    use crate::{index_table::IndexTable, rate_limiter::RateLimiter};
-    use gotatun_packet::{Packet, WgKind};
     use crate::x25519::{PublicKey, StaticSecret};
+    use crate::{index_table::IndexTable, rate_limiter::RateLimiter};
     use bytes::BytesMut;
+    use gotatun_packet::{Packet, WgKind};
     use mock_instant::thread_local::MockClock;
     use std::sync::Arc;
 
