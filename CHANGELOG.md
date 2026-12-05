@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 [3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
+### Fixed
+- One TUN frame that fails to decode (`InvalidData`) or that the device refuses (`InvalidInput`) no
+  longer stops the buffered TUN reader or sender. Only a gone device stops them. A closed TUN
+  descriptor (`EBADF`) now counts as a gone device on every Unix, not only on Linux.
+
 ### Changed
 - `noise::Tunn::handle_outgoing_packet` now takes any function that resolves to a `u16` as input.
   Decouple `handle_outgoing_packet` from `MtuWatcher`, which is just an implementation of such a
