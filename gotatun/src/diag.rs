@@ -59,6 +59,10 @@ pub(crate) static TUN_SINGLE_SENDS: Switch = Switch::new("GOTATUN_DIAG_TUN_SINGL
 /// (#260, J1851 experiment 4; for A/B runs on one binary).
 pub(crate) static NO_DIRECT_TUN: Switch = Switch::new("GOTATUN_DIAG_NO_DIRECT_TUN");
 
+/// Turn off the hand-over yield of the TUN read-ahead task, so it reads until the device is
+/// empty before the outgoing task runs (#260, J1851 step a; for A/B runs on one binary).
+pub(crate) static NO_TUN_HANDOVER: Switch = Switch::new("GOTATUN_DIAG_NO_TUN_HANDOVER");
+
 /// Send UDP datagrams one at a time instead of in batches.
 pub(crate) static UDP_SINGLE_SENDS: Switch = Switch::new("GOTATUN_DIAG_UDP_SINGLE_SENDS");
 

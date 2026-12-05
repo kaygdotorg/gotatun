@@ -493,15 +493,26 @@ impl<I: IpRecv> BufferedIpRecv<I> {
 
         let drop_guard = token.clone().drop_guard();
 
+        let handover = !crate::diag::NO_TUN_HANDOVER.on();
         let task = async move {
             let mut dropped: u64 = 0;
             loop {
                 match inner.recv(&mut pool).await {
                     Ok(packets) => {
+                        // Deliver before draining (#260, J1851 step a). When the channel was
+                        // empty, the outgoing task is (or soon will be) waiting on it, so a
+                        // lone packet should be encrypted and sent before this task spends a
+                        // read that only returns "would block". Yielding once puts the woken
+                        // consumer first on this worker; under load the channel is not empty
+                        // and this task keeps reading without yielding.
+                        let was_empty = tx.capacity() == tx.max_capacity();
                         for packet in packets {
                             if tx.send(packet).await.is_err() {
                                 return;
                             }
+                        }
+                        if handover && was_empty {
+                            tokio::task::yield_now().await;
                         }
                     }
                     Err(e) => {
@@ -584,7 +595,15 @@ mod tests {
         tun::{IpRecv, IpSend, MtuWatcher},
     };
     use bytes::BytesMut;
-    use std::{collections::VecDeque, io, sync::Arc, time::Duration};
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
     use tokio::sync::{Mutex, mpsc};
     use tokio_util::sync::CancellationToken;
     use zerocopy::IntoBytes;
@@ -821,6 +840,53 @@ mod tests {
             assert_eq!(ids, expected);
         }
         first.await.unwrap().unwrap();
+    }
+
+    /// A [`Script`] that counts how often the device is read.
+    struct Counted {
+        script: Script,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl IpRecv for Counted {
+        async fn recv<'a>(
+            &'a mut self,
+            pool: &mut PacketBufPool,
+        ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.script.recv(pool).await
+        }
+
+        fn mtu(&self) -> MtuWatcher {
+            self.script.mtu()
+        }
+    }
+
+    /// A lone packet reaches the consumer before the read-ahead task reads the device again
+    /// (#260, J1851 step a): the read that would only report "would block" comes after the
+    /// hand-over, not before it. The test runtime has one thread, so the order is exact.
+    #[tokio::test]
+    async fn lone_packet_is_handed_over_before_the_next_read() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(Mutex::new(Counted {
+            script: Script(VecDeque::from(vec![Ok(vec![packet(64, 1)])])),
+            reads: Arc::clone(&reads),
+        }));
+        let mut recv =
+            BufferedIpRecv::new(64, PacketBufPool::new(1), inner, CancellationToken::new()).await;
+        let mut pool = PacketBufPool::new(1);
+        let ids: Vec<u16> = tokio::time::timeout(Duration::from_secs(1), recv.recv(&mut pool))
+            .await
+            .expect("the lone packet must arrive")
+            .expect("the read-ahead task remains open")
+            .map(|packet| packet_id(&packet))
+            .collect();
+        assert_eq!(ids, [1]);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the device must not be read again before the consumer has the packet"
+        );
     }
 
     async fn scripted_recv(script: Vec<io::Result<Vec<Packet<Ip>>>>) -> BufferedIpRecv<Script> {
