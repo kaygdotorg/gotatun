@@ -540,7 +540,7 @@ impl<R: Rng + Send> Tunn<R> {
     pub fn handle_incoming_packet_validated(
         &mut self,
         packet: WgKind,
-        validated: Option<handshake::ValidatedInit>,
+        validated: Option<&handshake::ValidatedInit>,
     ) -> TunnResult {
         self.refresh_timer_clock();
         match packet {
@@ -555,7 +555,7 @@ impl<R: Rng + Send> Tunn<R> {
     fn handle_handshake_init(
         &mut self,
         p: Packet<WgHandshakeInit>,
-        validated: Option<handshake::ValidatedInit>,
+        validated: Option<&handshake::ValidatedInit>,
     ) -> Result<TunnResult, WireGuardError> {
         tracing::debug!("Received handshake_initiation: {}", p.sender_idx);
 
@@ -968,7 +968,7 @@ mod tests {
         let init = create_handshake_init(&mut initiator);
         let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
         let response = responder
-            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(validated));
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&validated));
         let TunnResult::WriteToNetwork(response) = response else {
             panic!("expected a handshake response, got {response:?}");
         };
@@ -990,7 +990,7 @@ mod tests {
             .format_handshake_initiation(true)
             .expect("a forced resend is always formatted");
         let response =
-            responder.handle_incoming_packet_validated(WgKind::HandshakeInit(second), Some(stale));
+            responder.handle_incoming_packet_validated(WgKind::HandshakeInit(second), Some(&stale));
         let TunnResult::WriteToNetwork(response) = response else {
             panic!("expected a handshake response, got {response:?}");
         };
@@ -1010,14 +1010,14 @@ mod tests {
         let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
         assert!(matches!(
             responder
-                .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(validated)),
+                .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&validated)),
             TunnResult::WriteToNetwork(_)
         ));
         let validated =
             handshake::parse_handshake_anon_validated(&secret, &public, &replay).unwrap();
         assert!(matches!(
             responder
-                .handle_incoming_packet_validated(WgKind::HandshakeInit(replay), Some(validated)),
+                .handle_incoming_packet_validated(WgKind::HandshakeInit(replay), Some(&validated)),
             TunnResult::Err(WireGuardError::WrongTai64nTimestamp)
         ));
     }
@@ -1063,7 +1063,7 @@ mod tests {
             Arc::new(RateLimiter::new(&new_public, HANDSHAKE_RATE_LIMIT)),
         );
         let result = responder
-            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(validated));
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&validated));
         assert!(
             matches!(result, TunnResult::Err(_)),
             "an initiation for the old key must be refused, got {result:?}"

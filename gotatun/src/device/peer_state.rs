@@ -144,7 +144,7 @@ impl PeerState {
         &mut self,
         packet: WgKind,
         addr: SocketAddr,
-        validated: Option<crate::noise::handshake::ValidatedInit>,
+        validated: Option<&crate::noise::handshake::ValidatedInit>,
     ) -> TunnResult {
         let is_handshake_resp = matches!(packet, WgKind::HandshakeResp(_));
         let side_port = matches!(&packet, WgKind::Data(data)
