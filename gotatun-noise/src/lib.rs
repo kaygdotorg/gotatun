@@ -340,11 +340,7 @@ impl<R: Rng + Send> Tunn<R> {
 
     /// Pad and retain a packet while a completed handshake queue is being drained.
     #[doc(hidden)]
-    pub fn queue_outgoing_packet(
-        &mut self,
-        packet: Packet,
-        tun_mtu: impl FnMut() -> u16,
-    ) {
+    pub fn queue_outgoing_packet(&mut self, packet: Packet, tun_mtu: impl FnMut() -> u16) {
         let packet = pad_to_x16(packet, tun_mtu);
         self.queue_packet(packet);
     }

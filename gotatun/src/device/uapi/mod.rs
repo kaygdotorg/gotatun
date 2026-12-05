@@ -735,8 +735,8 @@ mod tests {
         serialization::KeyBytes,
         udp::channel::{UdpChannelFactory, UdpChannelV4, UdpChannelV6},
     };
-    use std::net::{Ipv4Addr, Ipv6Addr};
     use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     /// Set and get a key through the real device control path over in-memory transports.
     /// Both directions share the same wiping allocation, even after the peer clears the key.
