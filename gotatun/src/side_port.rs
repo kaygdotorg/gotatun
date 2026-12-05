@@ -53,7 +53,9 @@
 
 // The byte-level mark lives in gotatun-noise, whose session code sets and reads it.
 #[allow(unused_imports)]
-pub(crate) use gotatun_noise::side_port::{MARK, MARK_OFFSET, MAX_LEN, clear, eligible, is_marked, mark};
+pub(crate) use gotatun_noise::side_port::{
+    MARK, MARK_OFFSET, MAX_LEN, clear, eligible, is_marked, mark,
+};
 
 use crate::packet_hash::PacketHash;
 use std::{

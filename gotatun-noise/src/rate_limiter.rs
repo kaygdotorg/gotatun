@@ -165,12 +165,7 @@ impl RateLimiter {
     }
 
     #[doc(hidden)]
-    pub fn format_cookie_reply(
-        &self,
-        idx: u32,
-        cookie: Cookie,
-        mac1: &[u8],
-    ) -> WgCookieReply {
+    pub fn format_cookie_reply(&self, idx: u32, cookie: Cookie, mac1: &[u8]) -> WgCookieReply {
         let mut wg_cookie_reply = WgCookieReply::new();
 
         // msg.message_type = 3

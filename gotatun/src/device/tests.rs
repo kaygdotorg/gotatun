@@ -124,9 +124,9 @@ impl IpRecv for BatchedTun {
 async fn batched_device_pair() -> (BatchedDevice, BatchedDevice) {
     use crate::device::{DeviceBuilder, Peer};
     use crate::udp::channel::{UdpChannelFactory, UdpChannelV4, UdpChannelV6};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use rand10::{SeedableRng, rngs::StdRng};
-    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 
     let (tun_a, app_tx_a, app_rx_a, observed_a) = batched_tun();
     let (tun_b, app_tx_b, app_rx_b, observed_b) = batched_tun();
@@ -1043,11 +1043,11 @@ async fn requested_keepalive_does_not_handshake_a_sessionless_peer() {
 async fn requested_keepalives_at_1000_peers_reach_only_live_sessions() {
     use crate::device::Peer;
     use futures::StreamExt;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 
     let (alice, mut bob, eve) = mock::device_pair().await;
     let idle = (0..999_u32).map(|index| {
@@ -2297,9 +2297,9 @@ async fn a_drain_requested_before_peer_removal_sends_nothing() {
 #[ignore = "measurement; run in release on a quiet host"]
 async fn requested_keepalives_cost_at_design_scale() {
     use crate::device::Peer;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use std::net::Ipv4Addr;
-    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 
     for total in [1_000_u32, 4_096] {
         let (alice, mut bob, _eve) = mock::device_pair().await;
@@ -2344,8 +2344,8 @@ async fn requested_keepalives_cost_at_design_scale() {
 async fn dynamically_added_peer_with_keepalive_always_initiates_handshake() {
     use crate::device::{DeviceBuilder, Peer};
     use crate::udp::channel::{UdpChannelFactory, UdpChannelV4, UdpChannelV6};
-    use ipnetwork::Ipv4Network;
     use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+    use ipnetwork::Ipv4Network;
 
     let (mock_tun, _app_tx, _app_rx) = mock::mock_tun();
     let local_ip = Ipv4Addr::new(10, 0, 0, 1);

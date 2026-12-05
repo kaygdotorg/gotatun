@@ -11,9 +11,9 @@ use std::{
     time::Duration,
 };
 
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::Ipv4Network;
 use tokio::sync::{Semaphore, mpsc};
-use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use zerocopy::IntoBytes;
 
 use super::{super::PIPELINE_BUFS, mock};
