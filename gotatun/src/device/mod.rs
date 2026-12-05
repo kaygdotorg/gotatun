@@ -2851,7 +2851,16 @@ impl<T: DeviceTransports> DeviceState<T> {
                             addr,
                             validated_init.as_ref(),
                         );
-                        drop(validated_init.take());
+                        // Assign, do not `take()`: assignment drops the value where it lies, so its
+                        // zeroizing drop wipes these bytes. `take()` would move a copy out to be
+                        // wiped and leave the original bytes in this slot (J1880 round 2).
+                        #[expect(
+                            unused_assignments,
+                            reason = "the assignment is for its in-place drop, not a later read"
+                        )]
+                        {
+                            validated_init = None;
+                        }
                         match result {
                             TunnResult::Done | TunnResult::Err(_) => {
                                 drop(peer);
