@@ -280,6 +280,7 @@ impl<R: Rng + Send> Tunn<R> {
         packet: Packet,
         tun_mtu: impl FnMut() -> u16,
     ) -> Option<WgKind> {
+        self.refresh_timer_clock();
         let packet = pad_to_x16(packet, tun_mtu);
         self.dangerously_handle_outgoing_packet(packet)
     }
@@ -504,6 +505,7 @@ impl<R: Rng + Send> Tunn<R> {
     /// Returns `Err(original_packet)` if there is no active session, or if the active session's
     /// sending counter has reached `REJECT_AFTER_MESSAGES`.
     pub fn encapsulate_with_session(&mut self, packet: Packet) -> Result<Packet<WgData>, Packet> {
+        self.refresh_timer_clock();
         let current = self.current;
         if let Some(session) = self
             .sessions
@@ -525,6 +527,7 @@ impl<R: Rng + Send> Tunn<R> {
     ///
     /// This dispatches to the appropriate handler based on packet type.
     pub fn handle_incoming_packet(&mut self, packet: WgKind) -> TunnResult {
+        self.refresh_timer_clock();
         match packet {
             WgKind::HandshakeInit(p) => self.handle_handshake_init(p),
             WgKind::HandshakeResp(p) => self.handle_handshake_response(p),
@@ -657,6 +660,7 @@ impl<R: Rng + Send> Tunn<R> {
         &mut self,
         packet: Packet<WgData>,
     ) -> Result<Packet, WireGuardError> {
+        self.refresh_timer_clock();
         let r_idx = packet.header.receiver_idx.get();
 
         // Search for the matching session. Almost always self.current, but older
@@ -693,6 +697,7 @@ impl<R: Rng + Send> Tunn<R> {
         &mut self,
         force_resend: bool,
     ) -> Option<Packet<WgHandshakeInit>> {
+        self.refresh_timer_clock();
         if self.handshake.is_in_progress() && !force_resend {
             return None;
         }
