@@ -27,7 +27,7 @@ use crate::{
 };
 use futures::{FutureExt as _, future::BoxFuture};
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Mutex, Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -465,6 +465,9 @@ pub struct BufferedIpRecv<I> {
     mtu: MtuWatcher,
     /// Move replies ahead of bulk data in each batch (#260, J720; see [`crate::priority`]).
     replies_first: bool,
+    /// Signalled whenever this side takes packets, so the read-ahead task can hand a lone
+    /// packet over before it reads the device again (#260, J1851 step a).
+    taken: Arc<Notify>,
 }
 
 impl<I: IpRecv> BufferedIpRecv<I> {
@@ -494,6 +497,8 @@ impl<I: IpRecv> BufferedIpRecv<I> {
         let drop_guard = token.clone().drop_guard();
 
         let handover = !crate::diag::NO_TUN_HANDOVER.on();
+        let taken = Arc::new(Notify::new());
+        let handed_over = Arc::clone(&taken);
         let task = async move {
             let mut dropped: u64 = 0;
             loop {
@@ -502,9 +507,13 @@ impl<I: IpRecv> BufferedIpRecv<I> {
                         // Deliver before draining (#260, J1851 step a). When the channel was
                         // empty, the outgoing task is (or soon will be) waiting on it, so a
                         // lone packet should be encrypted and sent before this task spends a
-                        // read that only returns "would block". Yielding once puts the woken
-                        // consumer first on this worker; under load the channel is not empty
-                        // and this task keeps reading without yielding.
+                        // read that only returns "would block". So this task waits until the
+                        // consumer has taken the packets. The consumer's wake-up of this task
+                        // lands in the worker's free next-task slot, so it runs right after the
+                        // consumer and no other worker is woken. (A plain yield would requeue
+                        // this task and wake a parked worker for it: one futex wake-up and a
+                        // spurious thread wake-up per packet, measured in J1851.) Under load
+                        // the channel is not empty and this task keeps reading without waiting.
                         let was_empty = tx.capacity() == tx.max_capacity();
                         for packet in packets {
                             if tx.send(packet).await.is_err() {
@@ -512,7 +521,9 @@ impl<I: IpRecv> BufferedIpRecv<I> {
                             }
                         }
                         if handover && was_empty {
-                            tokio::task::yield_now().await;
+                            // A permit left by an earlier take ends the wait at once; that
+                            // costs one early read, never a stall.
+                            handed_over.notified().await;
                         }
                     }
                     Err(e) => {
@@ -544,6 +555,7 @@ impl<I: IpRecv> BufferedIpRecv<I> {
             _phantom: std::marker::PhantomData,
             mtu,
             replies_first: crate::priority::mode().tun,
+            taken,
         }
     }
 }
@@ -567,6 +579,7 @@ impl<I: IpRecv> IpRecv for BufferedIpRecv<I> {
     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + 'a> {
         let max_n = self.rx.max_capacity();
         let n = self.rx.recv_many(&mut self.rx_packet_buf, max_n).await;
+        self.taken.notify_one();
         if n == 0 {
             // Channel is closed
             return Err(io::Error::new(
@@ -887,6 +900,33 @@ mod tests {
             1,
             "the device must not be read again before the consumer has the packet"
         );
+    }
+
+    /// After a hand-over the read-ahead task keeps reading: the next packet arrives without
+    /// a stall (#260, J1851 step a).
+    #[tokio::test]
+    async fn read_ahead_resumes_after_a_hand_over() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(Mutex::new(Counted {
+            script: Script(VecDeque::from(vec![
+                Ok(vec![packet(64, 1)]),
+                Ok(vec![packet(64, 2)]),
+            ])),
+            reads: Arc::clone(&reads),
+        }));
+        let mut recv =
+            BufferedIpRecv::new(64, PacketBufPool::new(1), inner, CancellationToken::new()).await;
+        let mut pool = PacketBufPool::new(1);
+        for expected in [1, 2] {
+            let ids: Vec<u16> = tokio::time::timeout(Duration::from_secs(1), recv.recv(&mut pool))
+                .await
+                .expect("each packet must arrive without a stall")
+                .expect("the read-ahead task remains open")
+                .map(|packet| packet_id(&packet))
+                .collect();
+            assert_eq!(ids, [expected]);
+        }
+        assert!(reads.load(Ordering::SeqCst) >= 2);
     }
 
     async fn scripted_recv(script: Vec<io::Result<Vec<Packet<Ip>>>>) -> BufferedIpRecv<Script> {
