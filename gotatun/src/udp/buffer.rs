@@ -43,7 +43,9 @@ static NEXT_DIAGNOSTIC_RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// full.
 #[derive(Clone)]
 pub struct BufferedUdpSend {
-    _send_task: Arc<Task>,
+    /// The task that owns the socket and sends the queued datagrams. Shared by every clone;
+    /// see [`Self::send_task`].
+    send_task: Arc<Task>,
 
     /// One FIFO keeps packets ordered when a peer's endpoint changes address family.
     send_tx: mpsc::Sender<BufferedUdpMessage>,
@@ -493,7 +495,7 @@ impl BufferedUdpSend {
         });
 
         Self {
-            _send_task: Arc::new(send_task),
+            send_task: Arc::new(send_task),
             send_tx,
             packet_slots,
             packet_capacity: capacity,
@@ -503,6 +505,13 @@ impl BufferedUdpSend {
 }
 
 impl BufferedUdpSend {
+    /// The send task, which owns the socket. A connection keeps one reference and stops the
+    /// task with [`Task::stop_shared`] after its packet tasks are gone, so the socket is closed
+    /// before the same port is bound again (#260, J1880 side finding).
+    pub(crate) fn send_task(&self) -> Arc<Task> {
+        Arc::clone(&self.send_task)
+    }
+
     /// Bench diagnostic (#260, J687): datagrams queued for the UDP socket and not yet sent.
     pub(crate) fn depth_probe(&self) -> crate::diag::DepthProbe {
         let tx = self.send_tx.downgrade();
@@ -659,6 +668,8 @@ impl UdpSend for BufferedUdpSend {
 /// buffer is empty.
 #[cfg(any(not(target_os = "linux"), test))]
 pub struct BufferedUdpReceive {
+    /// The task that owns the socket and fills the queue; see `recv_task`. Only read on
+    /// platforms other than Linux, where Linux builds this type for tests only.
     _recv_task: Arc<Task>,
     /// Bench diagnostic handle on the receive queue (#260, J687); never keeps it open. Linux
     /// builds this type only for tests, which never sample it.
@@ -671,6 +682,12 @@ pub struct BufferedUdpReceive {
 
 #[cfg(any(not(target_os = "linux"), test))]
 impl BufferedUdpReceive {
+    /// The receive task, which owns the socket; see [`BufferedUdpSend::send_task`].
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn recv_task(&self) -> Arc<Task> {
+        Arc::clone(&self._recv_task)
+    }
+
     /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
     ///
     /// Small datagrams get their own lane when `GOTATUN_REPLIES_FIRST` names `udp` (#260, J720;
