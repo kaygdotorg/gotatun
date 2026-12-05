@@ -2624,7 +2624,7 @@ mod tests {
 
         let mut senders = Vec::new();
         let mut drains = Vec::new();
-        for tag in [b'A', b'B'] {
+        for tag in *b"AB" {
             let (socket, address) = peer().await;
             let destination = address;
             let (done, wrong) = (Arc::clone(&done), Arc::clone(&wrong));
