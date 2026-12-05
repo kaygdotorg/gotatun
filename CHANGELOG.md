@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Read `CLOCK_MONOTONIC` on watchOS, as on macOS, iOS and tvOS. watchOS has no `CLOCK_BOOTTIME`,
   so the `noise` module did not build for the watchOS targets.
+- One TUN frame that fails to decode (`InvalidData`) or that the device refuses (`InvalidInput`) no
+  longer stops the buffered TUN reader or sender. Only a gone device stops them. A closed TUN
+  descriptor (`EBADF`) now counts as a gone device on every Unix, not only on Linux.
 
 
 ## [0.10.3] - 2026-11-09
