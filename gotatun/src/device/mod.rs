@@ -1188,7 +1188,32 @@ impl<T: DeviceTransports> Connection<T> {
             conn.stop().await;
         }
 
-        let (udp_tx, udp_rx) = device.open_listen_socket().await?;
+        let (udp_tx, udp_rx) = match device.open_listen_socket().await {
+            Ok(pair) => pair,
+            Err(error) => {
+                // The old connection is gone and the new state (a new key, for example) has no
+                // socket, so the device is down. Report it as a fatal error too, so an owner
+                // that waits on `Device::wait` rebuilds the device from the configuration it
+                // trusts instead of believing the old state is still live (#260, J1894 F3).
+                let fatal = match &error {
+                    Error::Bind(source, params) => Error::Bind(
+                        io::Error::new(source.kind(), source.to_string()),
+                        params.clone(),
+                    ),
+                    other => {
+                        Error::Bind(io::Error::other(other.to_string()), device.listen_params())
+                    }
+                };
+                device.fatal_error.send_if_modified(|slot| {
+                    let first = slot.is_none();
+                    if first {
+                        *slot = Some(fatal);
+                    }
+                    first
+                });
+                return Err(error);
+            }
+        };
 
         // Remember the bound port in case it was 0
         if let Some(addr) = udp_tx.local_addr()? {

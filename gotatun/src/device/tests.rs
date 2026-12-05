@@ -2522,3 +2522,32 @@ async fn key_only_change_during_pending_handshake() {
     );
 }
 
+/// When a reconfiguration cannot bind its socket, the call fails and the device reports a
+/// fatal error, so an owner waiting on `Device::wait` rebuilds it instead of trusting the old
+/// state (#260, J1894 F3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_rebind_reports_a_fatal_error() {
+    use crate::device::{DeviceBuilder, Error, Peer};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+    use tokio::time::timeout;
+
+    // Another socket holds the port the device is asked to move to.
+    let squatter = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).expect("squatter");
+    let taken = squatter.local_addr().unwrap().port();
+    let (tun, _app_tx, _app_rx) = mock::mock_tun();
+    let mut device = DeviceBuilder::new()
+        .with_private_key(StaticSecret::random())
+        .with_ip(tun)
+        .with_default_udp()
+        .with_listen_port(0)
+        .with_peer(Peer::new(PublicKey::from(&StaticSecret::random())))
+        .build()
+        .await
+        .expect("create device");
+    let result = device.set_listen_port(taken).await;
+    assert!(matches!(result, Err(Error::Bind(..))), "{result:?}");
+    timeout(Duration::from_secs(5), device.wait())
+        .await
+        .expect("the failed rebind is reported as a fatal error");
+    device.stop().await;
+}
