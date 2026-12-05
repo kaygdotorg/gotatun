@@ -120,6 +120,12 @@ impl PeerState {
         }
     }
 
+    /// [`Self::handle_incoming_packet_validated`] without a validated initiation, for tests.
+    #[cfg(test)]
+    pub fn handle_incoming_packet(&mut self, packet: WgKind, addr: SocketAddr) -> TunnResult {
+        self.handle_incoming_packet_validated(packet, addr, None)
+    }
+
     /// Process an incoming packet received from `addr`.
     ///
     /// Any accepted packet updates the peer endpoint to `addr`. Only transport data and the
@@ -129,11 +135,23 @@ impl PeerState {
     ///
     /// A data packet with the side mark (#260, J1159, [`crate::side_port`]) is delivered but
     /// moves neither endpoint, as in [`Self::complete_incoming_data`].
-    pub fn handle_incoming_packet(&mut self, packet: WgKind, addr: SocketAddr) -> TunnResult {
+    ///
+    /// `validated` is the first half of a handshake initiation that the receive task computed
+    /// from this same packet to find this peer (#260, J1851 experiment 3). The noise layer uses
+    /// it only when it matches the packet and the current responder key (see `ValidatedInit`),
+    /// so passing `None` or a stale value is always safe.
+    pub fn handle_incoming_packet_validated(
+        &mut self,
+        packet: WgKind,
+        addr: SocketAddr,
+        validated: Option<crate::noise::handshake::ValidatedInit>,
+    ) -> TunnResult {
         let is_handshake_resp = matches!(packet, WgKind::HandshakeResp(_));
         let side_port = matches!(&packet, WgKind::Data(data)
             if crate::side_port::is_marked(zerocopy::IntoBytes::as_bytes(&**data)));
-        let result = self.tunnel.handle_incoming_packet(packet);
+        let result = self
+            .tunnel
+            .handle_incoming_packet_validated(packet, validated);
         match result {
             TunnResult::WriteToTunnel(_) if side_port => {}
             TunnResult::WriteToNetwork(_) => {

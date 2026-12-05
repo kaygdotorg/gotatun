@@ -346,32 +346,41 @@ struct Cookies {
     write_cookie: Option<[u8; 16]>,
 }
 
-#[derive(Debug)]
-/// Partial handshake information extracted from a handshake initiation packet.
+/// The responder's state after the first half of an initiation (#260, J1851 experiment 3).
 ///
-/// This contains the peer's index and public key without requiring knowledge
-/// of which peer sent the packet.
-pub struct HalfHandshake {
-    /// The sender's session index.
-    pub peer_index: u32,
-    /// The sender's static public key.
-    pub peer_static_public: [u8; 32],
+/// This is everything up to and including the decryption of the initiator's static key:
+/// one X25519 exchange (`DH(responder.static_private, initiator.ephemeral_public)`), one
+/// AEAD open and the hash chain over the public fields. The responder computes it once to find
+/// the peer ([`parse_handshake_anon_validated`]) and again when it consumes the same packet;
+/// [`ValidatedInit`] carries it from the first step to the second.
+///
+/// The chaining key and hash are secret-derived, so they are wiped on drop.
+struct InitFirstHalf {
+    chaining_key: [u8; KEY_LEN],
+    hash: [u8; KEY_LEN],
+    peer_ephemeral_public: x25519::PublicKey,
+    peer_static_public: [u8; KEY_LEN],
 }
 
-/// Parse a handshake initiation packet without prior knowledge of the sender.
-///
-/// This performs cryptographic validation to extract the peer's public key
-/// from the handshake initiation, allowing the receiver to identify the peer.
+impl Drop for InitFirstHalf {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.chaining_key.zeroize();
+        self.hash.zeroize();
+    }
+}
+
+/// Compute [`InitFirstHalf`] for `packet` under the responder key pair.
 ///
 /// # Errors
 ///
-/// Returns an error if the packet is malformed or cryptographic validation fails.
-pub fn parse_handshake_anon(
+/// Fails when the encrypted static key does not open, i.e. the packet was not made for this
+/// responder key or was altered.
+fn init_first_half(
     static_private: &x25519::StaticSecret,
     static_public: &x25519::PublicKey,
     packet: &WgHandshakeInit,
-) -> Result<HalfHandshake, WireGuardError> {
-    let peer_index = packet.sender_idx.get();
+) -> Result<InitFirstHalf, WireGuardError> {
     // initiator.chaining_key = HASH(CONSTRUCTION)
     let mut chaining_key = INITIAL_CHAIN_KEY;
     // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
@@ -404,10 +413,114 @@ pub fn parse_handshake_anon(
         packet.encrypted_static.as_bytes(),
         &hash,
     )?;
-
-    Ok(HalfHandshake {
-        peer_index,
+    Ok(InitFirstHalf {
+        chaining_key,
+        hash,
+        peer_ephemeral_public,
         peer_static_public,
+    })
+}
+
+/// Bytes of an initiation that [`InitFirstHalf`] depends on: the unencrypted ephemeral key and
+/// the encrypted static key with its tag. Both are public wire fields.
+const INIT_BINDING_LEN: usize = KEY_LEN + KEY_LEN + 16;
+
+/// The public initiation fields that [`InitFirstHalf`] was computed from.
+fn init_binding(packet: &WgHandshakeInit) -> [u8; INIT_BINDING_LEN] {
+    let mut binding = [0u8; INIT_BINDING_LEN];
+    binding[..KEY_LEN].copy_from_slice(&packet.unencrypted_ephemeral);
+    binding[KEY_LEN..].copy_from_slice(packet.encrypted_static.as_bytes());
+    binding
+}
+
+#[derive(Debug)]
+/// Partial handshake information extracted from a handshake initiation packet.
+///
+/// This contains the peer's index and public key without requiring knowledge
+/// of which peer sent the packet.
+pub struct HalfHandshake {
+    /// The sender's session index.
+    pub peer_index: u32,
+    /// The sender's static public key.
+    pub peer_static_public: [u8; 32],
+}
+
+/// Parse a handshake initiation packet without prior knowledge of the sender.
+///
+/// This performs cryptographic validation to extract the peer's public key
+/// from the handshake initiation, allowing the receiver to identify the peer.
+///
+/// # Errors
+///
+/// Returns an error if the packet is malformed or cryptographic validation fails.
+pub fn parse_handshake_anon(
+    static_private: &x25519::StaticSecret,
+    static_public: &x25519::PublicKey,
+    packet: &WgHandshakeInit,
+) -> Result<HalfHandshake, WireGuardError> {
+    let first = init_first_half(static_private, static_public, packet)?;
+    Ok(HalfHandshake {
+        peer_index: packet.sender_idx.get(),
+        peer_static_public: first.peer_static_public,
+    })
+}
+
+/// The validated first half of one initiation, to hand to the peer that consumes it.
+///
+/// Made by [`parse_handshake_anon_validated`] and spent by the responder's consume step
+/// (`Tunn::handle_incoming_packet_validated`), which then skips recomputing the X25519
+/// exchange and the static-key decryption (#260, J1851 experiment 3).
+///
+/// It is bound to the exact packet and responder key it came from. The consume step uses it
+/// only when the packet's ephemeral and encrypted static fields and the responder's current
+/// static public key are byte-for-byte the ones it was made from; otherwise it recomputes
+/// everything, as without it. Every later check is unchanged: the decrypted static key must
+/// equal the peer's, the timestamp must open and be newer than the last one (replay), and the
+/// MAC and cookie checks ran before the parse. It is never stored past one packet, and its
+/// secret-derived parts are wiped on drop.
+pub struct ValidatedInit {
+    first: InitFirstHalf,
+    responder_static_public: [u8; KEY_LEN],
+    binding: [u8; INIT_BINDING_LEN],
+}
+
+impl ValidatedInit {
+    /// The initiator's decrypted static public key, to look up the peer.
+    pub fn peer_static_public(&self) -> [u8; KEY_LEN] {
+        self.first.peer_static_public
+    }
+
+    /// Whether this state was made from `packet` under the responder key `static_public`.
+    pub(crate) fn matches(
+        &self,
+        static_public: &x25519::PublicKey,
+        packet: &WgHandshakeInit,
+    ) -> bool {
+        self.responder_static_public == *static_public.as_bytes()
+            && self.binding == init_binding(packet)
+    }
+}
+
+impl std::fmt::Debug for ValidatedInit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedInit").finish_non_exhaustive()
+    }
+}
+
+/// Like [`parse_handshake_anon`], but also return the validated first half for the consume step.
+///
+/// # Errors
+///
+/// Returns an error if the packet is malformed or cryptographic validation fails.
+pub fn parse_handshake_anon_validated(
+    static_private: &x25519::StaticSecret,
+    static_public: &x25519::PublicKey,
+    packet: &WgHandshakeInit,
+) -> Result<ValidatedInit, WireGuardError> {
+    Ok(ValidatedInit {
+        first: init_first_half(static_private, static_public, packet)?,
+        responder_static_public: *static_public.as_bytes(),
+        binding: init_binding(packet),
     })
 }
 
@@ -550,47 +663,30 @@ impl Handshake {
         self.params.preshared_key()
     }
 
-    pub(super) fn receive_handshake_initialization(
+    /// Consume an initiation, reusing its validated first half when it belongs to this exact
+    /// packet and responder key (see [`ValidatedInit`]); otherwise recompute it.
+    pub(super) fn receive_handshake_initialization_validated(
         &mut self,
         packet: Packet<WgHandshakeInit>,
+        validated: Option<ValidatedInit>,
     ) -> Result<(Packet<WgHandshakeResp>, Session), WireGuardError> {
-        // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
-        // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
-        hash = b2s_hash(&hash, self.params.static_public.as_bytes());
         // msg.sender_index = little_endian(initiator.sender_index)
         let peer_index = packet.sender_idx;
-        // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-        let peer_ephemeral_public = x25519::PublicKey::from(packet.unencrypted_ephemeral);
-        // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
-        hash = b2s_hash(&hash, peer_ephemeral_public.as_bytes());
-        // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
-        // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(
-            &b2s_hmac(&chaining_key, peer_ephemeral_public.as_bytes()),
-            &[0x01],
-        );
-        // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-        let ephemeral_shared = self
-            .params
-            .static_private
-            .diffie_hellman(&peer_ephemeral_public);
-        let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
-        // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
-        // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
-
-        let mut peer_static_public_decrypted = [0u8; KEY_LEN];
-        // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-        aead_chacha20_open(
-            &mut peer_static_public_decrypted,
-            &key,
-            0,
-            packet.encrypted_static.as_bytes(),
-            &hash,
-        )?;
+        let first = match validated {
+            Some(validated) if validated.matches(&self.params.static_public, &packet) => {
+                validated.first
+            }
+            _ => init_first_half(
+                &self.params.static_private,
+                &self.params.static_public,
+                &packet,
+            )?,
+        };
+        let mut chaining_key = first.chaining_key;
+        let mut hash = first.hash;
+        let peer_ephemeral_public = first.peer_ephemeral_public;
+        let peer_static_public_decrypted = first.peer_static_public;
+        drop(first);
 
         if !constant_time_eq_n(
             self.params.peer_static_public.as_bytes(),

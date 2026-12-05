@@ -529,9 +529,22 @@ impl<R: Rng + Send> Tunn<R> {
     ///
     /// This dispatches to the appropriate handler based on packet type.
     pub fn handle_incoming_packet(&mut self, packet: WgKind) -> TunnResult {
+        self.handle_incoming_packet_validated(packet, None)
+    }
+
+    /// Process an incoming packet, reusing the validated first half of an initiation.
+    ///
+    /// `validated` comes from [`handshake::parse_handshake_anon_validated`] on this same packet
+    /// (#260, J1851 experiment 3). It is used only for a handshake initiation whose fields and
+    /// responder key match it, and ignored otherwise; see [`handshake::ValidatedInit`].
+    pub fn handle_incoming_packet_validated(
+        &mut self,
+        packet: WgKind,
+        validated: Option<handshake::ValidatedInit>,
+    ) -> TunnResult {
         self.refresh_timer_clock();
         match packet {
-            WgKind::HandshakeInit(p) => self.handle_handshake_init(p),
+            WgKind::HandshakeInit(p) => self.handle_handshake_init(p, validated),
             WgKind::HandshakeResp(p) => self.handle_handshake_response(p),
             WgKind::CookieReply(p) => self.handle_cookie_reply(&p),
             WgKind::Data(p) => self.handle_data(p),
@@ -542,11 +555,14 @@ impl<R: Rng + Send> Tunn<R> {
     fn handle_handshake_init(
         &mut self,
         p: Packet<WgHandshakeInit>,
+        validated: Option<handshake::ValidatedInit>,
     ) -> Result<TunnResult, WireGuardError> {
         tracing::debug!("Received handshake_initiation: {}", p.sender_idx);
 
         let n_bytes = p.as_bytes().len();
-        let (packet, session) = self.handshake.receive_handshake_initialization(p)?;
+        let (packet, session) = self
+            .handshake
+            .receive_handshake_initialization_validated(p, validated)?;
         self.rx_bytes += n_bytes;
 
         // Store new session in next slot
@@ -917,6 +933,109 @@ mod tests {
         );
 
         (my_tun, their_tun)
+    }
+
+    /// An initiator and a responder, plus the responder's key pair for the anonymous parse.
+    fn initiator_responder_with_key() -> (Tunn, Tunn, StaticSecret, PublicKey) {
+        let initiator_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let initiator_public = PublicKey::from(&initiator_secret);
+        let responder_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let responder_public = PublicKey::from(&responder_secret);
+        let initiator = Tunn::new(
+            initiator_secret,
+            responder_public,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&initiator_public, HANDSHAKE_RATE_LIMIT)),
+        );
+        let responder = Tunn::new(
+            responder_secret.clone(),
+            initiator_public,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&responder_public, HANDSHAKE_RATE_LIMIT)),
+        );
+        (initiator, responder, responder_secret, responder_public)
+    }
+
+    /// The validated first half of an initiation lets the responder answer it, and the
+    /// initiator accepts that answer (J1851 experiment 3).
+    #[test]
+    fn validated_initiation_completes_the_handshake() {
+        let (mut initiator, mut responder, secret, public) = initiator_responder_with_key();
+        let init = create_handshake_init(&mut initiator);
+        let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
+        let response = responder
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(validated));
+        let TunnResult::WriteToNetwork(response) = response else {
+            panic!("expected a handshake response, got {response:?}");
+        };
+        assert!(matches!(
+            initiator.handle_incoming_packet(response),
+            TunnResult::WriteToNetwork(_)
+        ));
+    }
+
+    /// State validated for one initiation is not used for another: the responder recomputes,
+    /// and the answer is still the right one for the packet it got.
+    #[test]
+    fn validated_state_of_another_initiation_is_not_used() {
+        let (mut initiator, mut responder, secret, public) = initiator_responder_with_key();
+        let first = create_handshake_init(&mut initiator);
+        let stale = handshake::parse_handshake_anon_validated(&secret, &public, &first).unwrap();
+        // A forced resend: a new initiation with a new ephemeral key.
+        let second = initiator
+            .format_handshake_initiation(true)
+            .expect("a forced resend is always formatted");
+        let response =
+            responder.handle_incoming_packet_validated(WgKind::HandshakeInit(second), Some(stale));
+        let TunnResult::WriteToNetwork(response) = response else {
+            panic!("expected a handshake response, got {response:?}");
+        };
+        assert!(matches!(
+            initiator.handle_incoming_packet(response),
+            TunnResult::WriteToNetwork(_)
+        ));
+    }
+
+    /// A replayed initiation is refused even when its validated first half is handed along:
+    /// the timestamp check still runs.
+    #[test]
+    fn replayed_initiation_is_refused_with_validated_state() {
+        let (mut initiator, mut responder, secret, public) = initiator_responder_with_key();
+        let init = create_handshake_init(&mut initiator);
+        let replay = init.clone();
+        let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
+        assert!(matches!(
+            responder
+                .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(validated)),
+            TunnResult::WriteToNetwork(_)
+        ));
+        let validated =
+            handshake::parse_handshake_anon_validated(&secret, &public, &replay).unwrap();
+        assert!(matches!(
+            responder
+                .handle_incoming_packet_validated(WgKind::HandshakeInit(replay), Some(validated)),
+            TunnResult::Err(WireGuardError::WrongTai64nTimestamp)
+        ));
+    }
+
+    /// State made under another responder key, or for other packet fields, does not match,
+    /// so the consume step recomputes (as after a key change between parse and consume).
+    #[test]
+    fn validated_state_matches_only_its_packet_and_responder_key() {
+        let (mut initiator, _, secret, public) = initiator_responder_with_key();
+        let init = create_handshake_init(&mut initiator);
+        let other = initiator
+            .format_handshake_initiation(true)
+            .expect("a forced resend is always formatted");
+        let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
+        let other_key = PublicKey::from(&StaticSecret::random_from_rng(&mut UnwrapErr(SysRng)));
+        assert!(validated.matches(&public, &init));
+        assert!(!validated.matches(&other_key, &init));
+        assert!(!validated.matches(&public, &other));
     }
 
     fn create_handshake_init(tun: &mut Tunn) -> Packet<WgHandshakeInit> {
