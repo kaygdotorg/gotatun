@@ -1038,6 +1038,33 @@ mod tests {
         assert!(!validated.matches(&public, &other));
     }
 
+    /// State validated under the responder's old key is not used after the responder changes
+    /// its key between the parse and the consume step (J1880 review of J1851 experiment 3).
+    ///
+    /// The receive task reads the device key once, so a key change can land between the two
+    /// steps. The initiation was made for the old key, so the responder must refuse it. If the
+    /// consume step trusted the old state, it would answer an initiation made for a key it no
+    /// longer holds.
+    #[test]
+    fn validated_state_from_before_a_key_change_is_not_used() {
+        let (mut initiator, mut responder, secret, public) = initiator_responder_with_key();
+        let init = create_handshake_init(&mut initiator);
+        let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
+        let new_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let new_public = PublicKey::from(&new_secret);
+        responder.set_static_private(
+            new_secret,
+            new_public,
+            Arc::new(RateLimiter::new(&new_public, HANDSHAKE_RATE_LIMIT)),
+        );
+        let result = responder
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(validated));
+        assert!(
+            matches!(result, TunnResult::Err(_)),
+            "an initiation for the old key must be refused, got {result:?}"
+        );
+    }
+
     fn create_handshake_init(tun: &mut Tunn) -> Packet<WgHandshakeInit> {
         tun.format_handshake_initiation(false)
             .expect("expected handshake init")
