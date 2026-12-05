@@ -2551,3 +2551,42 @@ async fn failed_rebind_reports_a_fatal_error() {
         .expect("the failed rebind is reported as a fatal error");
     device.stop().await;
 }
+
+/// The copy of a set-up error on the fatal-error channel keeps its variant: an I/O error stays
+/// an I/O error with its kind and message, and only errors that cannot be copied become
+/// `PipelineFailed` (#260, J1894 follow-up: non-bind errors must not be reported as `Bind`).
+#[test]
+fn set_up_error_copy_keeps_its_variant() {
+    use crate::device::Error;
+
+    let io = Error::IoError(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no address",
+    ));
+    match io.copy_for_report() {
+        Error::IoError(e) => {
+            assert_eq!(e.kind(), io::ErrorKind::AddrNotAvailable);
+            assert_eq!(e.to_string(), "no address");
+        }
+        other => panic!("an I/O error was reported as {other:?}"),
+    }
+    let params = crate::udp::UdpTransportFactoryParams {
+        addr: None,
+        port: 51820,
+        #[cfg(target_os = "linux")]
+        fwmark: None,
+    };
+    let bind = Error::Bind(io::Error::from(io::ErrorKind::AddrInUse), params);
+    assert!(matches!(bind.copy_for_report(), Error::Bind(e, p)
+        if e.kind() == io::ErrorKind::AddrInUse && p.port == 51820));
+    let panicked = Error::TaskPanicked {
+        task: "handle_incoming",
+        message: "boom".to_owned(),
+    };
+    assert!(matches!(panicked.copy_for_report(),
+        Error::TaskPanicked { task: "handle_incoming", message } if message == "boom"));
+    assert!(matches!(
+        Error::NotConnected.copy_for_report(),
+        Error::NotConnected
+    ));
+}
