@@ -86,19 +86,24 @@ NS_A=gtb-a NS_B=gtb-b IF_A=gtba0 IF_B=gtbb0 VETH_A=gtbv-a VETH_B=gtbv-b
 TUN_A=10.77.0.1 TUN_B=10.77.0.2 UL_A=10.78.0.1 UL_B=10.78.0.2 PORT=51820 RR_PORT=5300 MTU=1420
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CLK_TCK=$(getconf CLK_TCK)
-CREATED=() PIDS=()
+CREATED=()
 export WG_LOG_LEVEL=error LOG_LEVEL=error # keep logging out of the measurement
 export WG_SUDO=1 # gotatun-cli: skip the sudo-user lookup (it fails without a login session)
 umask 077
 
+# Stop every background process this script still has (engines, iperf3 client and server, both
+# probe ends) and remove the namespaces. `jobs -p` lists only live children of this shell, so a
+# PID that exited earlier and was reused by another process is never signalled.
 cleanup() {
   local p ns
-  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-  for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+  for p in $(jobs -p); do kill "$p" 2>/dev/null || true; done
+  for p in $(jobs -p); do wait "$p" 2>/dev/null || true; done
   for ns in "${CREATED[@]}"; do ip netns del "$ns" 2>/dev/null || true; done
   rm -f "/var/run/wireguard/$IF_A.sock" "/var/run/wireguard/$IF_B.sock"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 in_ns() { local ns=$1; shift; ip netns exec "$ns" "$@"; }
 
@@ -156,7 +161,7 @@ start_engine() {
   if [[ $bin == kernel ]]; then ip -n "$ns" link add "$ifc" type wireguard; return; fi
   # No shell function in front of the `&`: $! must be the engine itself (ip netns exec execs).
   ip netns exec "$ns" taskset -c "$cpus" "$bin" -f "$ifc" >"$OUT/raw/engine-$ifc.log" 2>&1 &
-  ENGINE_PID=$!; PIDS+=("$ENGINE_PID")
+  ENGINE_PID=$!
   until [[ -S /var/run/wireguard/$ifc.sock ]]; do
     sleep 0.1; ((++n < 50)) || die "$bin did not create its control socket"
   done
@@ -195,9 +200,9 @@ run_one() {
   done
   hs=$((($(date +%s%N) - t0) / 1000000))
 
-  ip netns exec $NS_B taskset -c "$CPU_S" iperf3 -s -1 -B $TUN_B >/dev/null 2>&1 & sp=$!; PIDS+=("$sp")
+  ip netns exec $NS_B taskset -c "$CPU_S" iperf3 -s -1 -B $TUN_B >/dev/null 2>&1 & sp=$!
   n=0; until in_ns $NS_B ss -ltn | grep -q ':5201 '; do sleep 0.1; ((++n < 50)) || die "iperf3 server"; done
-  ip netns exec $NS_B taskset -c "$CPU_S" python3 -I "$HERE/rr.py" serve $TUN_B $RR_PORT >"$OUT/raw/$id.rrs.log" 2>&1 & rs=$!; PIDS+=("$rs")
+  ip netns exec $NS_B taskset -c "$CPU_S" python3 -I "$HERE/rr.py" serve $TUN_B $RR_PORT >"$OUT/raw/$id.rrs.log" 2>&1 & rs=$!
   n=0; until in_ns $NS_B ss -ltn | grep -q ":$RR_PORT "; do sleep 0.1; ((++n < 50)) || die "rr server"; done
   [[ -n $PID_A ]] && { ca=$(ticks "$PID_A"); cb=$(ticks "$PID_B"); }
   ip netns exec $NS_A taskset -c "$CPU_C" iperf3 -c $TUN_B -B $TUN_A -t "$SECS" -P "$flows" -C "$cc" -J \
