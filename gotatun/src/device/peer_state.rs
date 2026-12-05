@@ -22,10 +22,10 @@ use tokio::sync::watch;
 use crate::device::daita::{DaitaHooks, DaitaSettings};
 use crate::noise::PresharedKey;
 use crate::noise::errors::WireGuardError;
-use crate::noise::{Tunn, TunnResult};
+use crate::noise::{Tunn, TunnResult, VerifiedDecryption};
 #[cfg(feature = "daita")]
 use crate::packet;
-use crate::packet::{Packet, WgHandshakeInit, WgKind};
+use crate::packet::{Packet, WgData, WgHandshakeInit, WgKind};
 #[cfg(feature = "daita")]
 use crate::tun::MtuWatcher;
 #[cfg(feature = "daita")]
@@ -133,6 +133,20 @@ impl PeerState {
         result
     }
 
+    /// Apply the tunnel bookkeeping after a worker decrypts an incoming data packet.
+    pub(crate) fn complete_incoming_data(
+        &mut self,
+        result: Result<VerifiedDecryption, WireGuardError>,
+        addr: SocketAddr,
+    ) -> TunnResult {
+        let result = self.tunnel.complete_incoming_packet(result);
+        if matches!(result, TunnResult::WriteToTunnel(_)) {
+            self.endpoint.addr = Some(addr);
+            self.confirm_endpoint(addr);
+        }
+        result
+    }
+
     /// Record `addr` as the confirmed endpoint after a packet proved key possession.
     ///
     /// This runs on every decrypted packet under the peer lock the caller already holds. It is a
@@ -143,6 +157,15 @@ impl PeerState {
             self.endpoint.confirmed = Some(addr);
         }
     }
+
+    /// Prepare a data packet for parallel decryption under its selected session.
+    pub(crate) fn prepare_incoming_data(
+        &mut self,
+        packet: Packet<WgData>,
+    ) -> crate::noise::PreparedIncoming {
+        self.tunnel.prepare_incoming_packet(WgKind::Data(packet))
+    }
+
     /// Subscribe to completions of handshakes that we initiated.
     ///
     /// The receiver only sees completions that happen after this call.
