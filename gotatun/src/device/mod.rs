@@ -1516,18 +1516,14 @@ impl<T: DeviceTransports> Device<T> {
     ///
     /// [`Error::NotConnected`] while the device is down.
     pub async fn rehandshake_all(&self, public_keys: &[x25519::PublicKey]) -> Result<usize, Error> {
-        let (peers, udp, packet_lookup) = {
+        let (peers, packet_lookup) = {
             let device = self.inner.read().await;
-            let connection = device.connection.as_ref().ok_or(Error::NotConnected)?;
+            device.connection.as_ref().ok_or(Error::NotConnected)?;
             let peers: Vec<_> = public_keys
                 .iter()
                 .filter_map(|key| device.peers.get(key).cloned())
                 .collect();
-            (
-                peers,
-                connection.udp.clone(),
-                Arc::clone(&device.packet_lookup),
-            )
+            (peers, Arc::clone(&device.packet_lookup))
         };
         let mut sent = 0;
         let mut batch = Vec::with_capacity(REHANDSHAKE_BATCH);
@@ -1552,9 +1548,21 @@ impl<T: DeviceTransports> Device<T> {
                     batch.push((packet, endpoint));
                 }
             }
+            // Send under the device read lock, using the connection's socket by reference: a
+            // clone kept across the batches would hold the port open past a reconfiguration's
+            // stop, and the rebind on the same port would fail (#260, J1894 F1).
+            let device = self.inner.read().await;
+            let Some(connection) = device.connection.as_ref() else {
+                break;
+            };
             for (packet, endpoint) in batch.drain(..) {
                 // As for a timer's initiation, one unsendable packet drops only itself.
-                if udp.send_to(packet.into(), endpoint).await.is_ok() {
+                if connection
+                    .udp
+                    .send_to(packet.into(), endpoint)
+                    .await
+                    .is_ok()
+                {
                     sent += 1;
                 }
             }
@@ -1596,15 +1604,11 @@ impl<T: DeviceTransports> Device<T> {
         public_key: &x25519::PublicKey,
         rehandshake: bool,
     ) -> Result<(), Error> {
-        let (peer_arc, udp, packet_lookup) = {
+        let (peer_arc, packet_lookup) = {
             let device = self.inner.read().await;
-            let connection = device.connection.as_ref().ok_or(Error::NotConnected)?;
+            device.connection.as_ref().ok_or(Error::NotConnected)?;
             let peer_arc = Arc::clone(device.peers.get(public_key).ok_or(Error::PeerNotFound)?);
-            (
-                peer_arc,
-                connection.udp.clone(),
-                Arc::clone(&device.packet_lookup),
-            )
+            (peer_arc, Arc::clone(&device.packet_lookup))
         };
 
         let peer_key = peer_order_key(&peer_arc);
@@ -1641,7 +1645,12 @@ impl<T: DeviceTransports> Device<T> {
 
         if let Some((packet, endpoint_addr)) = initiation {
             // NOTE: Like `handle_timers`, this does not trigger DAITA events.
-            udp.send_to(packet.into(), endpoint_addr).await?;
+            // Send under the device read lock, using the socket by reference, so the wait for
+            // the handshake below holds no socket: a key-only change meanwhile must be able to
+            // rebind the same port (#260, J1894 F1).
+            let device = self.inner.read().await;
+            let connection = device.connection.as_ref().ok_or(Error::NotConnected)?;
+            connection.udp.send_to(packet.into(), endpoint_addr).await?;
         }
 
         // The sender is dropped along with the peer

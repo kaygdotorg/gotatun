@@ -2475,3 +2475,50 @@ async fn key_only_change_rebinds_same_port() {
     .expect("key-only changes");
     device.stop().await;
 }
+
+/// A key-only change succeeds while an API handshake waits for its answer: the waiting
+/// `force_handshake` must not keep a socket, or the rebind on the same port fails and the
+/// tunnel stays down (#260, J1894 F1; the product's key rotation takes this path).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_only_change_during_pending_handshake() {
+    use crate::device::{DeviceBuilder, Peer};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+
+    // A loopback sink that never answers, so the handshake stays pending; nothing leaves the
+    // host.
+    let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sink");
+    let sink_addr = sink.local_addr().unwrap();
+    let peer_key = PublicKey::from(&StaticSecret::random());
+    let (tun, _app_tx, _app_rx) = mock::mock_tun();
+    let device = DeviceBuilder::new()
+        .with_private_key(StaticSecret::random())
+        .with_ip(tun)
+        .with_default_udp()
+        .with_listen_port(0)
+        .with_peer(Peer::new(peer_key).with_endpoint(sink_addr))
+        .build()
+        .await
+        .expect("create device");
+    let device = Arc::new(device);
+    let waiter = tokio::spawn({
+        let device = Arc::clone(&device);
+        async move {
+            let _ = device.force_handshake(&peer_key).await;
+        }
+    });
+    // Let the initiation go out, so the handshake is waiting for an answer.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let result = tokio::spawn({
+        let device = Arc::clone(&device);
+        async move { device.set_private_key(StaticSecret::random()).await }
+    })
+    .await
+    .expect("key change task");
+    waiter.abort();
+    let _ = waiter.await;
+    assert!(
+        result.is_ok(),
+        "key-only change failed while a handshake waited: {result:?}"
+    );
+}
+
