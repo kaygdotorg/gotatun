@@ -22,6 +22,14 @@
 //! - At true idle the wakes are timers with no readable descriptor, so nothing spins.
 //! - What is left: up to one `budget` of CPU per packet that arrives after a quiet gap.
 //!
+//! The back-off (#260, J1910): a one-way sparse stream (no reply) never ends a spin with work,
+//! so every packet would cost a full budget on both endpoints, up to about 19 % of a core
+//! near 780 packets per second. So after [`BACKOFF_AFTER`] spins in a row that ran out of
+//! budget, no new spin is armed. A spin that ends with work re-arms it, and so does a sleep
+//! of at least [`BACKOFF_REARM`]. While backed off, one probe spin may run per
+//! [`BACKOFF_REARM`], so that echo traffic that starts during a one-way stream re-arms it.
+//! An echo ends its spins with work (the reply), so it never backs off.
+//!
 //! How to use:
 //! 1. Build the runtime with [`ParkSpin::install`]. Without it nothing spins, and the rest
 //!    of this module costs one registry entry per descriptor.
@@ -41,8 +49,9 @@
 
 use std::cell::Cell;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Most descriptors one spin checks. A device has one UDP socket per address family and
@@ -69,9 +78,79 @@ static WORK: AtomicU64 = AtomicU64::new(0);
 /// Set while one thread spins.
 static SPINNER: AtomicBool = AtomicBool::new(false);
 
+/// Spins in a row that ran out of budget after which the spin backs off.
+pub const BACKOFF_AFTER: u32 = 8;
+
+/// A sleep at least this long re-arms a backed-off spin; while backed off, one probe spin may
+/// run per this interval.
+pub const BACKOFF_REARM: Duration = Duration::from_secs(1);
+
+/// The process-wide back-off state, shared like the spinner.
+static BACKOFF: Backoff = Backoff::new();
+
 /// Number of spins that actually ran (won [`SPINNER`]), for tests.
 #[cfg(test)]
 static SPINS: AtomicU64 = AtomicU64::new(0);
+
+/// Tests only: when set, spins and readiness checks look only at these descriptors and
+/// ignore the crypto work counter, so that sockets and crypto workers of other tests running
+/// in the same process cannot change a test's outcome.
+#[cfg(test)]
+static ISOLATE: RwLock<Option<Vec<RawFd>>> = RwLock::new(None);
+
+/// Monotonic nanoseconds since the first call in this process, as a plain number that fits
+/// an atomic.
+fn now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Counts spins that ran out of budget in a row, and when the last spin ran, to decide
+/// whether a packet that woke a quiet runtime may arm a spin (see the module docs).
+///
+/// Relaxed atomics are enough: only one thread spins at a time, and a stale read only shifts
+/// the back-off by one spin.
+struct Backoff {
+    /// Spins in a row that ran out of budget, capped at [`BACKOFF_AFTER`].
+    wasted: AtomicU32,
+    /// [`now_ns`] when the last spin ended.
+    last_spin: AtomicU64,
+}
+
+impl Backoff {
+    const fn new() -> Self {
+        Self {
+            wasted: AtomicU32::new(0),
+            last_spin: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether a wake at `now` (ns) after a sleep of `slept` may arm a spin. A sleep of at
+    /// least [`BACKOFF_REARM`] resets the back-off.
+    fn allow(&self, now: u64, slept: Duration) -> bool {
+        if slept >= BACKOFF_REARM {
+            self.wasted.store(0, Ordering::Relaxed);
+            return true;
+        }
+        if self.wasted.load(Ordering::Relaxed) < BACKOFF_AFTER {
+            return true;
+        }
+        let since = now.saturating_sub(self.last_spin.load(Ordering::Relaxed));
+        since >= BACKOFF_REARM.as_nanos() as u64
+    }
+
+    /// Record how a spin that ended at `now` (ns) went: `woke` when work arrived.
+    fn record(&self, now: u64, woke: bool) {
+        self.last_spin.store(now, Ordering::Relaxed);
+        if woke {
+            self.wasted.store(0, Ordering::Relaxed);
+        } else {
+            let wasted = self.wasted.load(Ordering::Relaxed);
+            self.wasted
+                .store((wasted + 1).min(BACKOFF_AFTER), Ordering::Relaxed);
+        }
+    }
+}
 
 std::thread_local! {
     /// When this worker last entered its park, after any spin.
@@ -181,7 +260,8 @@ fn after_unpark(config: ParkSpin) {
     let Some(start) = PARK_START.with(|start| start.take()) else {
         return;
     };
-    if start.elapsed() >= config.idle && any_ready() {
+    let slept = start.elapsed();
+    if slept >= config.idle && any_ready() && BACKOFF.allow(now_ns(), slept) {
         ARMED.with(|armed| armed.set(true));
     }
 }
@@ -194,6 +274,17 @@ fn snapshot() -> ([libc::pollfd; MAX_FDS], usize) {
         events: 0,
         revents: 0,
     }; MAX_FDS];
+    #[cfg(test)]
+    if let Some(only) = ISOLATE.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for (slot, &fd) in pollfds.iter_mut().zip(only.iter()) {
+            *slot = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+        }
+        return (pollfds, only.len().min(MAX_FDS));
+    }
     let fds = FDS.read().unwrap_or_else(|e| e.into_inner());
     for (slot, &fd) in pollfds.iter_mut().zip(fds.iter()) {
         *slot = libc::pollfd {
@@ -228,7 +319,18 @@ fn spin(budget: Duration) -> bool {
     #[cfg(test)]
     SPINS.fetch_add(1, Ordering::Relaxed);
     let (mut pollfds, count) = snapshot();
-    let woke = spin_on(budget, &mut pollfds, count, &WORK);
+    #[cfg(test)]
+    let isolated = AtomicU64::new(0);
+    #[cfg(test)]
+    let work = if ISOLATE.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+        &isolated
+    } else {
+        &WORK
+    };
+    #[cfg(not(test))]
+    let work = &WORK;
+    let woke = spin_on(budget, &mut pollfds, count, work);
+    BACKOFF.record(now_ns(), woke);
     SPINNER.store(false, Ordering::Release);
     woke
 }
@@ -402,50 +504,171 @@ mod tests {
         }
     }
 
+    /// A two-worker runtime with the spin installed (250 µs, 1 ms) and a task that reads one
+    /// registered UDP socket. Spins look only at that socket (see [`ISOLATE`]), and the
+    /// back-off starts clear. Holds [`SERIAL`] for its whole life.
+    struct Fixture {
+        runtime: Option<tokio::runtime::Runtime>,
+        tx: UdpSocket,
+        target: std::net::SocketAddr,
+        received: std::sync::mpsc::Receiver<usize>,
+        _registration: Registration,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let target = rx.local_addr().unwrap();
+            rx.set_nonblocking(true).unwrap();
+            *ISOLATE.write().unwrap() = Some(vec![rx.as_raw_fd()]);
+            BACKOFF.wasted.store(0, Ordering::SeqCst);
+            BACKOFF.last_spin.store(0, Ordering::SeqCst);
+            let registration = Registration::new(rx.as_fd());
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(2).enable_all();
+            ParkSpin::new(Duration::from_micros(250), Duration::from_millis(1))
+                .install(&mut builder);
+            let runtime = builder.build().unwrap();
+            let (got, received) = std::sync::mpsc::channel::<usize>();
+            runtime.spawn(async move {
+                let rx = tokio::net::UdpSocket::from_std(rx).unwrap();
+                let mut buf = [0u8; 64];
+                loop {
+                    let n = rx.recv(&mut buf).await.unwrap();
+                    if got.send(n).is_err() {
+                        return;
+                    }
+                }
+            });
+            Self {
+                runtime: Some(runtime),
+                tx,
+                target,
+                received,
+                _registration: registration,
+                _serial: serial,
+            }
+        }
+
+        /// Send one datagram and wait until the runtime task has read it.
+        fn packet(&self) {
+            self.tx.send_to(b"x", self.target).unwrap();
+            self.received.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            drop(self.runtime.take());
+            *ISOLATE.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     /// On a two-worker runtime with the spin installed, one datagram that ends a quiet sleep
     /// arms exactly one spin, and a back-to-back burst that follows right after arms none
     /// beyond the burst's own first packet.
     #[test]
     fn one_packet_after_idle_arms_exactly_one_spin() {
-        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.worker_threads(2).enable_all();
-        ParkSpin::new(Duration::from_micros(250), Duration::from_millis(1)).install(&mut builder);
-        let runtime = builder.build().unwrap();
-
-        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let target = rx.local_addr().unwrap();
-        rx.set_nonblocking(true).unwrap();
-        let registration = Registration::new(rx.as_fd());
-        let (got, received) = std::sync::mpsc::channel::<usize>();
-        runtime.spawn(async move {
-            let rx = tokio::net::UdpSocket::from_std(rx).unwrap();
-            let mut buf = [0u8; 64];
-            loop {
-                let n = rx.recv(&mut buf).await.unwrap();
-                if got.send(n).is_err() {
-                    return;
-                }
-            }
-        });
-
+        let fixture = Fixture::new();
         let before = settle(Duration::from_millis(50));
-        tx.send_to(b"one", target).unwrap();
-        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        fixture.packet();
         let after = settle(Duration::from_millis(50));
         assert_eq!(after - before, 1, "one packet after idle must arm one spin");
 
         for _ in 0..64 {
-            tx.send_to(b"burst", target).unwrap();
+            fixture.tx.send_to(b"burst", fixture.target).unwrap();
         }
         for _ in 0..64 {
-            received.recv_timeout(Duration::from_secs(5)).unwrap();
+            fixture
+                .received
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
         }
         let burst = settle(Duration::from_millis(50)) - after;
         assert!(burst <= 1, "a burst armed {burst} spins");
+    }
 
-        drop(runtime);
-        drop(registration);
+    /// A one-way stream with gaps longer than the idle threshold (nothing ends a spin with
+    /// work) runs exactly [`BACKOFF_AFTER`] spins, then none. A packet after a sleep of
+    /// [`BACKOFF_REARM`] spins again.
+    #[test]
+    fn one_way_stream_backs_off() {
+        let fixture = Fixture::new();
+        let before = settle(Duration::from_millis(50));
+        for _ in 0..3 * BACKOFF_AFTER {
+            fixture.packet();
+            // sleep: a gap of more than the 1 ms idle threshold, so every packet could arm.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let streamed = settle(Duration::from_millis(50)) - before;
+        assert_eq!(
+            streamed,
+            u64::from(BACKOFF_AFTER),
+            "spins before the back-off"
+        );
+
+        // sleep: a real idle period re-arms the spin.
+        std::thread::sleep(BACKOFF_REARM + Duration::from_millis(100));
+        fixture.packet();
+        let rearmed = settle(Duration::from_millis(50)) - before - streamed;
+        assert_eq!(rearmed, 1, "a packet after a long sleep must spin again");
+    }
+
+    const MS: u64 = 1_000_000;
+    const SHORT: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn backoff_blocks_after_wasted_spins_and_work_rearms() {
+        let backoff = Backoff::new();
+        let mut now = 10 * MS;
+        for _ in 0..BACKOFF_AFTER {
+            assert!(backoff.allow(now, SHORT));
+            backoff.record(now, false);
+            now += 5 * MS;
+        }
+        assert!(
+            !backoff.allow(now, SHORT),
+            "backed off after the wasted spins"
+        );
+        // A probe after the re-arm interval may run; it wastes again, so the next is blocked.
+        now += BACKOFF_REARM.as_nanos() as u64;
+        assert!(backoff.allow(now, SHORT), "one probe per interval");
+        backoff.record(now, false);
+        assert!(!backoff.allow(now + 5 * MS, SHORT));
+        // A probe that ends with work re-arms fully.
+        now += BACKOFF_REARM.as_nanos() as u64;
+        assert!(backoff.allow(now, SHORT));
+        backoff.record(now, true);
+        assert!(backoff.allow(now + 5 * MS, SHORT));
+    }
+
+    #[test]
+    fn backoff_mixed_spins_never_block() {
+        let backoff = Backoff::new();
+        let mut now = 10 * MS;
+        for i in 0..10 * BACKOFF_AFTER {
+            assert!(backoff.allow(now, SHORT), "spin {i} must be allowed");
+            // An echo with stray pure acknowledgements: every other spin finds work.
+            backoff.record(now, i % 2 == 0);
+            now += 5 * MS;
+        }
+    }
+
+    #[test]
+    fn backoff_long_sleep_rearms() {
+        let backoff = Backoff::new();
+        let now = 10 * MS;
+        for _ in 0..BACKOFF_AFTER {
+            backoff.record(now, false);
+        }
+        assert!(!backoff.allow(now + MS, SHORT));
+        assert!(backoff.allow(now + 2 * MS, BACKOFF_REARM));
+        assert!(
+            backoff.allow(now + 3 * MS, SHORT),
+            "the long sleep cleared the count"
+        );
     }
 }
