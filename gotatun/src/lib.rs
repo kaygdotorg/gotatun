@@ -28,6 +28,10 @@ pub mod device;
 mod diag;
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub(crate) mod packet_hash;
+/// Idle-gated spin before a runtime worker parks, for lower idle-tunnel latency (#260); see
+/// the module docs.
+#[cfg(target_os = "linux")]
+pub mod park_spin;
 #[cfg(feature = "device")]
 mod priority;
 pub mod tun;

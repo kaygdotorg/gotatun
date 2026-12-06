@@ -70,8 +70,10 @@ pub enum Error {
 /// Implements [`IpSend`] and [`IpRecv`].
 #[derive(Clone)]
 pub struct TunDevice {
-    tun: Arc<tun::AsyncDevice>,
+    // `state` comes first so its park-spin registration drops before the descriptor in
+    // `tun` closes (fields drop in declaration order).
     state: Arc<TunDeviceState>,
+    tun: Arc<tun::AsyncDevice>,
 }
 
 struct TunDeviceState {
@@ -89,6 +91,10 @@ struct TunDeviceState {
 
     #[cfg(target_os = "linux")]
     read_buf: tokio::sync::Mutex<BytesMut>,
+    /// Lets a worker that spins before parking see packets on this device (#260). Must drop
+    /// before the descriptor in `TunDevice::tun` closes.
+    #[cfg(target_os = "linux")]
+    _park_spin: crate::park_spin::Registration,
 }
 
 impl TunDevice {
@@ -220,6 +226,14 @@ impl TunDevice {
             }
         });
 
+        #[cfg(target_os = "linux")]
+        let park_spin = {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(tun.as_ref().deref());
+            // SAFETY: `tun` owns this descriptor and outlives the borrow, which ends with
+            // this block. The device type offers only `AsRawFd`, not `AsFd`.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            crate::park_spin::Registration::new(fd)
+        };
         Ok(Self {
             tun,
             state: Arc::new(TunDeviceState {
@@ -231,6 +245,8 @@ impl TunDevice {
                 offloads,
                 #[cfg(target_os = "linux")]
                 read_buf: tokio::sync::Mutex::new(BytesMut::zeroed(MAX_TUN_FRAME_LEN)),
+                #[cfg(target_os = "linux")]
+                _park_spin: park_spin,
             }),
         })
     }

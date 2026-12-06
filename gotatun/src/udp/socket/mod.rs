@@ -195,6 +195,10 @@ type OsSocket = read_watched::ReadWatchedSocket;
 type OsSocket = tokio::net::UdpSocket;
 
 struct UdpSocketState {
+    /// Lets a worker that spins before parking see datagrams on this socket (#260). Declared
+    /// before `socket` so it drops before the descriptor closes.
+    #[cfg(target_os = "linux")]
+    _park_spin: crate::park_spin::Registration,
     /// The socket, or on a macOS split pair its `IPV6_V6ONLY` `[::]:<port>` side.
     socket: OsSocket,
     /// macOS: the AF_INET `0.0.0.0:<port>` side of a split pair, which carries all IPv4 traffic
@@ -384,6 +388,10 @@ impl UdpSocket {
 
         let socket = Self {
             inner: Arc::new(UdpSocketState {
+                #[cfg(target_os = "linux")]
+                _park_spin: crate::park_spin::Registration::new(std::os::fd::AsFd::as_fd(
+                    inner.get_ref(),
+                )),
                 socket: inner,
                 #[cfg(target_os = "macos")]
                 v4,

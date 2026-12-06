@@ -169,8 +169,35 @@ fn setup_console_logging(level: Level) {
 fn with_tokio_runtime(f: impl Future<Output = Result<()>>) -> Result<()> {
     // Note: We must spawn the tokio runtime after forking the process.
     // Otherwise, we see issues with file descriptors being bad, etc.
-    let rt = tokio::runtime::Runtime::new().context("Failed to create tokio runtime")?;
+    // Same settings as `Runtime::new()`, plus the optional idle-gated park spin (#260).
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    #[cfg(target_os = "linux")]
+    if let Some(spin) = park_spin_from_env() {
+        spin.install(&mut builder);
+    }
+    let rt = builder.build().context("Failed to create tokio runtime")?;
     rt.block_on(f)
+}
+
+/// Read the experiment knob for the idle-gated park spin (#260): `GOTATUN_PARK_SPIN_US` is
+/// the spin budget in microseconds, and `GOTATUN_PARK_SPIN_IDLE_US` the quiet sleep that arms
+/// a spin (default 1000). Unset, zero or not a number leaves the spin off. The library reads
+/// no environment; this knob exists only in the command-line tool, for measurements.
+#[cfg(target_os = "linux")]
+fn park_spin_from_env() -> Option<gotatun::park_spin::ParkSpin> {
+    use std::time::Duration;
+    let budget = parse_micros(std::env::var("GOTATUN_PARK_SPIN_US").ok().as_deref())?;
+    let idle = parse_micros(std::env::var("GOTATUN_PARK_SPIN_IDLE_US").ok().as_deref())
+        .unwrap_or(Duration::from_millis(1));
+    Some(gotatun::park_spin::ParkSpin::new(budget, idle))
+}
+
+/// Turn a positive whole number of microseconds into a duration; anything else is `None`.
+#[cfg(target_os = "linux")]
+fn parse_micros(text: Option<&str>) -> Option<std::time::Duration> {
+    let micros: u64 = text?.trim().parse().ok()?;
+    (micros > 0).then(|| std::time::Duration::from_micros(micros))
 }
 
 async fn wait_for_shutdown(mut device: Device<DefaultDeviceTransports>) {
@@ -289,5 +316,20 @@ mod test {
         assert!(check_tun_name("utunX").is_err());
         assert!(check_tun_name("utun-1").is_err());
         assert!(check_tun_name("utun123abc").is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn park_spin_knob_parsing() {
+        use std::time::Duration;
+        assert_eq!(super::parse_micros(None), None);
+        assert_eq!(super::parse_micros(Some("")), None);
+        assert_eq!(super::parse_micros(Some("0")), None);
+        assert_eq!(super::parse_micros(Some("abc")), None);
+        assert_eq!(super::parse_micros(Some("-5")), None);
+        assert_eq!(
+            super::parse_micros(Some(" 250 ")),
+            Some(Duration::from_micros(250))
+        );
     }
 }

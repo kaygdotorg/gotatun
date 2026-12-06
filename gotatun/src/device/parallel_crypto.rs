@@ -1275,10 +1275,18 @@ impl WorkerThreads {
                     match job {
                         CryptoJob::Encrypt(run, result_sender, active) => {
                             let _ = result_sender.send(encrypt_run(run));
+                            // After the send, so a spinning worker that stops finds the
+                            // result already there (#260, J1909 F2).
+                            #[cfg(target_os = "linux")]
+                            crate::park_spin::note_work();
                             drop(active);
                         }
                         CryptoJob::Decrypt(run, result_sender, active) => {
                             let _ = result_sender.send(decrypt_run(run));
+                            // After the send, so a spinning worker that stops finds the
+                            // result already there (#260, J1909 F2).
+                            #[cfg(target_os = "linux")]
+                            crate::park_spin::note_work();
                             drop(active);
                         }
                     }
