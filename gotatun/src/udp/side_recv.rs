@@ -117,6 +117,23 @@ impl<R: UdpRecv> UdpRecv for WithSide<R> {
         }
     }
 
+    /// Forward the main receiver's validated initiations, but never for a datagram from the
+    /// side socket (J1880c, review finding 1). The side datagram is read one at a time and has
+    /// no state of its own; `recv_buf.main` may still hold the main receiver's untaken states
+    /// at the same index, and handing one of those on with the side datagram would pair a
+    /// state with a packet it was not made from. The device would catch that with
+    /// `ValidatedInit::matches` and recompute, but the state must not travel at all.
+    fn take_validated_init(
+        recv_buf: &mut Self::RecvManyBuf,
+        index: usize,
+    ) -> Option<Box<crate::noise::handshake::ValidatedInit>> {
+        if recv_buf.from_side {
+            None
+        } else {
+            R::take_validated_init(&mut recv_buf.main, index)
+        }
+    }
+
     fn release_recv_buf(&self, recv_buf: &mut Self::RecvManyBuf) {
         self.main.release_recv_buf(&mut recv_buf.main);
     }
@@ -128,11 +145,20 @@ impl<R: UdpRecv> UdpRecv for WithSide<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::WithSide;
+    use super::{SideRecvBuf, WithSide};
     use crate::{
-        packet::{Packet, PacketBufPool},
+        noise::{
+            Tunn,
+            handshake::{ValidatedInit, parse_handshake_anon_validated},
+            index_table::IndexTable,
+            rate_limiter::RateLimiter,
+        },
+        packet::{Packet, PacketBufPool, WgKind},
         udp::{UdpRecv, UdpTransportFactory, UdpTransportFactoryParams, socket::UdpSocketFactory},
+        x25519::{PublicKey, StaticSecret},
     };
+    use std::sync::Arc;
+    use zerocopy::IntoBytes;
 
     /// The default socket factory binds a side pair on its own port, and one receiver hears a
     /// datagram sent to either port: the main socket's and the side socket's.
@@ -183,6 +209,144 @@ mod tests {
         assert_eq!(
             <WithSide<crate::udp::socket::UdpSocket> as UdpRecv>::rx_timestamp_ns(&buf, 0),
             0
+        );
+    }
+
+    /// A receiver that hands one validated state per batch index, for the forwarding tests.
+    struct Handing {
+        packets: Vec<Vec<u8>>,
+    }
+
+    /// The handed states by batch index; taking one leaves `None`.
+    #[derive(Default)]
+    struct HandingBuf {
+        states: Vec<Option<Box<ValidatedInit>>>,
+    }
+
+    impl UdpRecv for Handing {
+        type RecvManyBuf = HandingBuf;
+
+        async fn recv_from(
+            &mut self,
+            pool: &mut PacketBufPool,
+        ) -> std::io::Result<(Packet, std::net::SocketAddr)> {
+            let Some(bytes) = self.packets.pop() else {
+                return std::future::pending().await;
+            };
+            let mut packet = pool.get();
+            packet.buf_mut().clear();
+            packet.buf_mut().extend_from_slice(&bytes);
+            Ok((packet, "192.0.2.1:1".parse().unwrap()))
+        }
+
+        async fn recv_many_from(
+            &mut self,
+            recv_buf: &mut HandingBuf,
+            pool: &mut PacketBufPool,
+            packets: &mut Vec<(Packet, std::net::SocketAddr)>,
+        ) -> std::io::Result<()> {
+            let (packet, source) = self.recv_from(pool).await?;
+            recv_buf.states.truncate(packets.len());
+            recv_buf.states.resize_with(packets.len(), || None);
+            recv_buf.states.push(Some(validated_for(&packet)));
+            packets.push((packet, source));
+            Ok(())
+        }
+
+        fn take_validated_init(
+            recv_buf: &mut HandingBuf,
+            index: usize,
+        ) -> Option<Box<ValidatedInit>> {
+            recv_buf.states.get_mut(index).and_then(Option::take)
+        }
+    }
+
+    /// The fixed responder key the fixture's initiations are made for.
+    fn responder() -> (StaticSecret, PublicKey) {
+        let secret = StaticSecret::from([0x42; 32]);
+        let public = PublicKey::from(&secret);
+        (secret, public)
+    }
+
+    /// The validated first half of the initiation in `bytes`, made for [`responder`].
+    fn validated_for(bytes: &[u8]) -> Box<ValidatedInit> {
+        let Ok(WgKind::HandshakeInit(init)) = Packet::copy_from(bytes).try_into_wg() else {
+            unreachable!("the fixture only sends initiations")
+        };
+        let (secret, public) = responder();
+        parse_handshake_anon_validated(&secret, &public, &init).unwrap()
+    }
+
+    /// One initiation made for [`responder`].
+    fn initiation() -> Vec<u8> {
+        let initiator = StaticSecret::random();
+        let initiator_public = PublicKey::from(&initiator);
+        let mut tunn = Tunn::new(
+            initiator,
+            responder().1,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&initiator_public, 0)),
+        );
+        tunn.format_handshake_initiation(true)
+            .expect("a forced initiation")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// `WithSide` hands the main receiver's states on, once each, and never for a datagram
+    /// that came from the side socket (J1880c, invariants I10 and I14).
+    ///
+    /// The side receiver here answers first while the main one has nothing; the main buffer
+    /// still holds an untaken state at index 0 from an earlier batch. The side datagram at
+    /// index 0 must not get it.
+    #[tokio::test]
+    async fn validated_states_pass_through_only_from_the_main_socket() {
+        let mut pool = PacketBufPool::new(8);
+        let mut buf = SideRecvBuf::<HandingBuf>::default();
+
+        // Main batch: one initiation with its state, taken once.
+        let mut merged = WithSide::new(
+            Handing {
+                packets: vec![initiation()],
+            },
+            None,
+        );
+        let mut packets = Vec::new();
+        merged
+            .recv_many_from(&mut buf, &mut pool, &mut packets)
+            .await
+            .unwrap();
+        assert!(WithSide::<Handing>::take_validated_init(&mut buf, 0).is_some());
+        assert!(
+            WithSide::<Handing>::take_validated_init(&mut buf, 0).is_none(),
+            "a state is handed out once"
+        );
+        assert!(WithSide::<Handing>::take_validated_init(&mut buf, 7).is_none());
+
+        // An untaken state is left in the main buffer; then the side socket delivers.
+        packets.clear();
+        // The main socket stays silent this time.
+        let mut merged = WithSide::new(
+            Handing { packets: vec![] },
+            Some(Handing {
+                packets: vec![initiation()],
+            }),
+        );
+        buf.main.states = vec![Some(validated_for(&initiation()))];
+        merged
+            .recv_many_from(&mut buf, &mut pool, &mut packets)
+            .await
+            .unwrap();
+        assert_eq!(packets.len(), 1, "the side datagram arrived");
+        assert!(
+            WithSide::<Handing>::take_validated_init(&mut buf, 0).is_none(),
+            "a side datagram must not carry the main buffer's state"
+        );
+        assert!(
+            buf.main.states[0].is_some(),
+            "the main receiver still owns (and will wipe) its state"
         );
     }
 

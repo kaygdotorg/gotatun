@@ -150,6 +150,31 @@ pub trait UdpRecv: Send + Sync {
         0
     }
 
+    /// Take the validated first half of the initiation that became `packets[index]` in the last
+    /// [`UdpRecv::recv_many_from`] call, if this receiver already computed it (#260, J1880c).
+    ///
+    /// A receiver that decrypts initiations before the device sees them (an admission check,
+    /// say) can hand its work over here, so the device does not run the same X25519 exchange
+    /// and static-key decryption again. The device trusts nothing it is handed: it uses the
+    /// state only if [`ValidatedInit::matches`] its own static key and this exact packet, and
+    /// recomputes otherwise; every later check runs as without it.
+    ///
+    /// Contract: each state is given out at most once. A second call for the same index, an
+    /// index past the batch, or an index that holds no initiation returns `None`. A receiver
+    /// that hands states must drop (and so wipe) the ones nobody takes no later than its next
+    /// `recv_many_from` call, when that call is cancelled, and in
+    /// [`UdpRecv::release_recv_buf`]. The default hands nothing, so the device behaves exactly
+    /// as without this method.
+    ///
+    /// [`ValidatedInit::matches`]: crate::noise::handshake::ValidatedInit::matches
+    fn take_validated_init(
+        recv_buf: &mut Self::RecvManyBuf,
+        index: usize,
+    ) -> Option<Box<crate::noise::handshake::ValidatedInit>> {
+        let _ = (recv_buf, index);
+        None
+    }
+
     /// Give the memory behind an idle `recv_buf` back to the OS while keeping it usable.
     ///
     /// The device calls this after the link has been idle, never while a
