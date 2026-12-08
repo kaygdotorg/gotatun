@@ -27,12 +27,14 @@ use crate::udp::{UdpRecv, UdpSend};
 /// full.
 #[derive(Clone)]
 pub struct BufferedUdpSend {
-    _send_task: Arc<Task>,
+    /// The task that owns the socket and sends the queued packets. Shared by every clone; see
+    /// [`Self::send_task`].
+    send_task: Arc<Task>,
 
-    /// Channel where IPv4 packets are sent to `_send_task`
+    /// Channel where IPv4 packets are sent to `send_task`
     send_tx_v4: mpsc::Sender<(Packet, SocketAddr)>,
 
-    /// Channel where IPv6 packets are sent to `_send_task`
+    /// Channel where IPv6 packets are sent to `send_task`
     send_tx_v6: mpsc::Sender<(Packet, SocketAddr)>,
 }
 
@@ -83,10 +85,16 @@ impl BufferedUdpSend {
         });
 
         Self {
-            _send_task: Arc::new(send_task),
+            send_task: Arc::new(send_task),
             send_tx_v4,
             send_tx_v6,
         }
+    }
+
+    /// The task that owns the socket. The connection keeps this handle so that it can stop the
+    /// task, and close the socket, before it returns from its own stop.
+    pub(crate) fn send_task(&self) -> Arc<Task> {
+        Arc::clone(&self.send_task)
     }
 }
 
@@ -119,7 +127,8 @@ impl UdpSend for BufferedUdpSend {
 /// buffer is full. Any call to [`UdpRecv::recv_from`] on _this_ object will not block unless the
 /// buffer is empty.
 pub struct BufferedUdpReceive {
-    _recv_task: Arc<Task>,
+    /// The task that owns the socket and reads from it; see [`Self::recv_task`].
+    recv_task: Arc<Task>,
     recv_rx: mpsc::Receiver<io::Result<(Packet, SocketAddr)>>,
 }
 
@@ -162,9 +171,15 @@ impl BufferedUdpReceive {
         });
 
         Self {
-            _recv_task: Arc::new(recv_task),
+            recv_task: Arc::new(recv_task),
             recv_rx,
         }
+    }
+
+    /// The task that owns the socket. The connection keeps this handle so that it can stop the
+    /// task, and close the socket, before it returns from its own stop.
+    pub(crate) fn recv_task(&self) -> Arc<Task> {
+        Arc::clone(&self.recv_task)
     }
 }
 
