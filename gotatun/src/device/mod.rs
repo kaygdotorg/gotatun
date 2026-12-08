@@ -2943,7 +2943,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                         let result = peer.handle_incoming_packet_validated(
                             packet,
                             addr,
-                            validated_init.as_ref(),
+                            validated_init.as_deref(),
                         );
                         // Assign, do not `take()`: assignment drops the value where it lies, so its
                         // zeroizing drop wipes these bytes. `take()` would move a copy out to be

@@ -354,7 +354,9 @@ struct Cookies {
 /// the peer ([`parse_handshake_anon_validated`]) and again when it consumes the same packet;
 /// [`ValidatedInit`] carries it from the first step to the second.
 ///
-/// The chaining key and hash are secret-derived, so they are wiped on drop.
+/// The chaining key and hash are secret-derived, so they are wiped on drop. The decrypted
+/// initiator static key is wiped too: the initiation encrypts it so that onlookers cannot tell
+/// who is connecting, and a copy left in freed heap would undo that (J1880c, review finding 3).
 struct InitFirstHalf {
     chaining_key: [u8; KEY_LEN],
     hash: [u8; KEY_LEN],
@@ -367,6 +369,7 @@ impl Drop for InitFirstHalf {
         use zeroize::Zeroize as _;
         self.chaining_key.zeroize();
         self.hash.zeroize();
+        self.peer_static_public.zeroize();
     }
 }
 
@@ -386,6 +389,8 @@ fn init_first_half(
     // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
     let mut hash = INITIAL_CHAIN_HASH;
     hash = b2s_hash(&hash, static_public.as_bytes());
+    #[cfg(any(test, feature = "test-counters"))]
+    test_counters::note(static_public.as_bytes(), test_counters::Event::FirstHalf);
     // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
     let peer_ephemeral_public = x25519::PublicKey::from(packet.unencrypted_ephemeral);
     // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
@@ -471,14 +476,40 @@ pub fn parse_handshake_anon(
 /// (`Tunn::handle_incoming_packet_validated`), which then skips recomputing the X25519
 /// exchange and the static-key decryption (#260, J1851 experiment 3).
 ///
-/// It is bound to the exact packet and responder key it came from. The consume step uses it
-/// only when the packet's ephemeral and encrypted static fields and the responder's current
-/// static public key are byte-for-byte the ones it was made from; otherwise it recomputes
-/// everything, as without it. Every later check is unchanged: the decrypted static key must
-/// equal the peer's, the timestamp must open and be newer than the last one (replay), and the
-/// MAC and cookie checks ran before the parse. It is never stored past one packet, it is only
-/// lent to the consume step (never moved, so no unwiped copy is left behind), and its
-/// secret-derived parts are wiped when its owner drops it.
+/// It is bound to the exact packet and responder key it came from. Its users check
+/// [`ValidatedInit::matches`] before they trust it, and the consume step checks it again: the
+/// packet's ephemeral and encrypted static fields and the responder's current static public key
+/// must be byte-for-byte the ones it was made from; otherwise everything is recomputed, as
+/// without it. Every later check is unchanged: the decrypted static key must equal the peer's,
+/// the timestamp must open and be newer than the last one (replay), and the MAC and cookie
+/// checks run before the consume step.
+///
+/// Lifetime and wiping: it only exists boxed ([`parse_handshake_anon_validated`] returns a
+/// `Box`), so moving it through queues and futures moves a pointer and never leaves an unwiped
+/// copy of the secret-derived bytes behind (J1880 F1). A receiver may hand it to the device with
+/// its packet, and it may then wait in the device's handshake queue until that packet is served
+/// (J1880c). The consume step only borrows it. Its secret-derived parts and the initiator's
+/// static key are wiped when its owner drops it.
+///
+/// It cannot be made or copied outside this crate:
+///
+/// ```compile_fail
+/// fn copy(v: &gotatun_noise::handshake::ValidatedInit) -> gotatun_noise::handshake::ValidatedInit {
+///     v.clone()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// let _: gotatun_noise::handshake::ValidatedInit = Default::default();
+/// ```
+///
+/// ```compile_fail
+/// let _ = gotatun_noise::handshake::ValidatedInit {
+///     first: todo!(),
+///     responder_static_public: [0; 32],
+///     binding: [0; 80],
+/// };
+/// ```
 pub struct ValidatedInit {
     first: InitFirstHalf,
     responder_static_public: [u8; KEY_LEN],
@@ -492,13 +523,20 @@ impl ValidatedInit {
     }
 
     /// Whether this state was made from `packet` under the responder key `static_public`.
-    pub(crate) fn matches(
-        &self,
-        static_public: &x25519::PublicKey,
-        packet: &WgHandshakeInit,
-    ) -> bool {
+    ///
+    /// A receiver that was handed this state checks it before it looks the peer up with
+    /// [`Self::peer_static_public`], so the lookup uses the key a recomputation would find.
+    pub fn matches(&self, static_public: &x25519::PublicKey, packet: &WgHandshakeInit) -> bool {
         self.responder_static_public == *static_public.as_bytes()
             && self.binding == init_binding(packet)
+    }
+}
+
+#[cfg(any(test, feature = "test-counters"))]
+impl Drop for ValidatedInit {
+    /// Count the drop for [`test_counters::live_validated`]. The fields wipe themselves.
+    fn drop(&mut self) {
+        test_counters::note(&self.responder_static_public, test_counters::Event::Dropped);
     }
 }
 
@@ -510,6 +548,14 @@ impl std::fmt::Debug for ValidatedInit {
 
 /// Like [`parse_handshake_anon`], but also return the validated first half for the consume step.
 ///
+/// The state is boxed, so it can be handed on and queued without copying its secret-derived
+/// bytes (see [`ValidatedInit`]).
+///
+/// Precondition: `static_public` is the public key of `static_private`, as in every caller,
+/// which derive one from the other. A mismatched pair cannot make a state that later passes
+/// (the timestamp opens only under the peer's real shared key), but the state's binding to
+/// `static_public` would then describe a key that did not decrypt it, so debug builds assert it.
+///
 /// # Errors
 ///
 /// Returns an error if the packet is malformed or cryptographic validation fails.
@@ -517,12 +563,75 @@ pub fn parse_handshake_anon_validated(
     static_private: &x25519::StaticSecret,
     static_public: &x25519::PublicKey,
     packet: &WgHandshakeInit,
-) -> Result<ValidatedInit, WireGuardError> {
-    Ok(ValidatedInit {
+) -> Result<Box<ValidatedInit>, WireGuardError> {
+    debug_assert_eq!(
+        x25519::PublicKey::from(static_private).as_bytes(),
+        static_public.as_bytes(),
+        "the responder's static key pair does not match"
+    );
+    let validated = Box::new(ValidatedInit {
         first: init_first_half(static_private, static_public, packet)?,
         responder_static_public: *static_public.as_bytes(),
         binding: init_binding(packet),
-    })
+    });
+    #[cfg(any(test, feature = "test-counters"))]
+    test_counters::note(static_public.as_bytes(), test_counters::Event::Created);
+    Ok(validated)
+}
+
+/// Per-responder-key counts of the expensive first half, for tests of the hand-off (J1880c).
+///
+/// Built only for this crate's tests and with the `test-counters` feature, which the device's
+/// and the product's tests turn on. Counts are kept per responder static public key, so tests
+/// that run in parallel, each with its own random key, never see each other's work.
+#[cfg(any(test, feature = "test-counters"))]
+pub mod test_counters {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    /// What happened to one responder key's first-half work.
+    pub(super) enum Event {
+        /// One X25519 + static-key decryption ran.
+        FirstHalf,
+        /// A [`super::ValidatedInit`] was made.
+        Created,
+        /// A [`super::ValidatedInit`] was dropped (and so wiped).
+        Dropped,
+    }
+
+    /// `[first halves, created, dropped]` per responder public key.
+    static COUNTS: Mutex<Option<HashMap<[u8; 32], [u64; 3]>>> = Mutex::new(None);
+
+    /// Record one event for `responder`.
+    pub(super) fn note(responder: &[u8; 32], event: Event) {
+        let mut counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = counts
+            .get_or_insert_with(HashMap::new)
+            .entry(*responder)
+            .or_default();
+        entry[event as usize] += 1;
+    }
+
+    fn read(responder: &[u8; 32]) -> [u64; 3] {
+        COUNTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|counts| counts.get(responder).copied())
+            .unwrap_or_default()
+    }
+
+    /// How many times the first half (one X25519 + one AEAD open) ran under `responder`'s key.
+    pub fn first_halves(responder: &[u8; 32]) -> u64 {
+        read(responder)[0]
+    }
+
+    /// How many validated states made under `responder`'s key are still alive (made minus
+    /// dropped). Zero once every path has dropped, and so wiped, its state.
+    pub fn live_validated(responder: &[u8; 32]) -> i64 {
+        let [_, created, dropped] = read(responder);
+        i64::try_from(created).unwrap_or(i64::MAX) - i64::try_from(dropped).unwrap_or(i64::MAX)
+    }
 }
 
 impl NoiseParams {
@@ -1052,6 +1161,58 @@ impl Handshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropping a validated state wipes its heap allocation in place: the chaining key, the
+    /// hash and the initiator's decrypted static key read as zeros after the drop and before
+    /// the memory is freed (J1880c, invariant I13 and review finding 3).
+    ///
+    /// The state is dropped with `drop_in_place` on its own allocation, so the test reads the
+    /// very bytes the allocator gets back, not a moved-from copy.
+    #[test]
+    fn dropping_a_validated_state_wipes_its_heap_bytes() {
+        use rand10::rand_core::UnwrapErr;
+        use rand10::rngs::SysRng;
+        let responder = x25519::StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let responder_public = x25519::PublicKey::from(&responder);
+        let initiator = x25519::StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
+        let initiator_public = x25519::PublicKey::from(&initiator);
+        let mut handshake = Handshake::new(
+            initiator,
+            initiator_public,
+            responder_public,
+            IndexTable::from_os_rng(),
+            None,
+        );
+        let init = handshake.format_handshake_initiation();
+        let validated = parse_handshake_anon_validated(&responder, &responder_public, &init)
+            .expect("the initiation is for this responder");
+        assert_ne!(validated.first.peer_static_public, [0; KEY_LEN]);
+        assert_ne!(validated.first.chaining_key, [0; KEY_LEN]);
+        let raw = Box::into_raw(validated);
+        // SAFETY: `raw` came from `Box::into_raw` and is dropped exactly once here. The fields
+        // read afterwards are plain byte arrays inside the still-allocated block, which their
+        // drop leaves initialised; the block is then freed with the layout `Box` used.
+        let (chaining_key, hash, peer_static_public) = unsafe {
+            std::ptr::drop_in_place(raw);
+            let first = std::ptr::addr_of!((*raw).first);
+            let read = (
+                std::ptr::addr_of!((*first).chaining_key).read(),
+                std::ptr::addr_of!((*first).hash).read(),
+                std::ptr::addr_of!((*first).peer_static_public).read(),
+            );
+            std::alloc::dealloc(raw.cast(), std::alloc::Layout::new::<ValidatedInit>());
+            read
+        };
+        assert_eq!(
+            chaining_key, [0; KEY_LEN],
+            "chaining key left in freed heap"
+        );
+        assert_eq!(hash, [0; KEY_LEN], "hash left in freed heap");
+        assert_eq!(
+            peer_static_public, [0; KEY_LEN],
+            "the initiator's identity left in freed heap"
+        );
+    }
 
     #[test]
     fn chacha20_seal_rfc7530_test_vector() {

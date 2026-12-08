@@ -968,7 +968,7 @@ mod tests {
         let init = create_handshake_init(&mut initiator);
         let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
         let response = responder
-            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&validated));
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&*validated));
         let TunnResult::WriteToNetwork(response) = response else {
             panic!("expected a handshake response, got {response:?}");
         };
@@ -989,8 +989,8 @@ mod tests {
         let second = initiator
             .format_handshake_initiation(true)
             .expect("a forced resend is always formatted");
-        let response =
-            responder.handle_incoming_packet_validated(WgKind::HandshakeInit(second), Some(&stale));
+        let response = responder
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(second), Some(&*stale));
         let TunnResult::WriteToNetwork(response) = response else {
             panic!("expected a handshake response, got {response:?}");
         };
@@ -1010,14 +1010,14 @@ mod tests {
         let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
         assert!(matches!(
             responder
-                .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&validated)),
+                .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&*validated)),
             TunnResult::WriteToNetwork(_)
         ));
         let validated =
             handshake::parse_handshake_anon_validated(&secret, &public, &replay).unwrap();
         assert!(matches!(
             responder
-                .handle_incoming_packet_validated(WgKind::HandshakeInit(replay), Some(&validated)),
+                .handle_incoming_packet_validated(WgKind::HandshakeInit(replay), Some(&*validated)),
             TunnResult::Err(WireGuardError::WrongTai64nTimestamp)
         ));
     }
@@ -1063,11 +1063,55 @@ mod tests {
             Arc::new(RateLimiter::new(&new_public, HANDSHAKE_RATE_LIMIT)),
         );
         let result = responder
-            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&validated));
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&*validated));
         assert!(
             matches!(result, TunnResult::Err(_)),
             "an initiation for the old key must be refused, got {result:?}"
         );
+    }
+
+    /// The first half runs once to make a validated state and not again when the consume step
+    /// is handed that state; a state that does not match is recomputed (J1880c, invariant I8 at
+    /// the noise level). The counters are per responder key, so parallel tests do not mix.
+    #[test]
+    fn handed_state_saves_exactly_one_first_half() {
+        let (mut initiator, mut responder, secret, public) = initiator_responder_with_key();
+        let key = *public.as_bytes();
+        let init = create_handshake_init(&mut initiator);
+        let validated = handshake::parse_handshake_anon_validated(&secret, &public, &init).unwrap();
+        assert_eq!(handshake::test_counters::first_halves(&key), 1);
+        let result = responder
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(init), Some(&*validated));
+        assert!(matches!(result, TunnResult::WriteToNetwork(_)));
+        assert_eq!(
+            handshake::test_counters::first_halves(&key),
+            1,
+            "the matching handed state must replace the consume step's first half"
+        );
+        // A stale state (another initiation) is not used: one more first half.
+        let other = initiator
+            .format_handshake_initiation(true)
+            .expect("a forced resend is always formatted");
+        let result = responder
+            .handle_incoming_packet_validated(WgKind::HandshakeInit(other), Some(&*validated));
+        assert!(matches!(result, TunnResult::WriteToNetwork(_)));
+        assert_eq!(handshake::test_counters::first_halves(&key), 2);
+        assert_eq!(handshake::test_counters::live_validated(&key), 1);
+        drop(validated);
+        assert_eq!(handshake::test_counters::live_validated(&key), 0);
+    }
+
+    /// A pair whose public half is not the private half's is a caller bug; debug builds stop
+    /// on it instead of binding the state to a key that did not decrypt it (J1880c, review
+    /// finding 4).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the responder's static key pair does not match")]
+    fn a_mismatched_static_pair_is_refused_in_debug_builds() {
+        let (mut initiator, _, secret, _) = initiator_responder_with_key();
+        let init = create_handshake_init(&mut initiator);
+        let wrong = PublicKey::from(&StaticSecret::random_from_rng(&mut UnwrapErr(SysRng)));
+        let _ = handshake::parse_handshake_anon_validated(&secret, &wrong, &init);
     }
 
     fn create_handshake_init(tun: &mut Tunn) -> Packet<WgHandshakeInit> {

@@ -31,6 +31,10 @@ ring = ["gotatun-crypto/ring"]
 # WebAssembly selects it automatically, since neither C backend builds there.
 rustcrypto = ["gotatun-crypto/rustcrypto"]
 
+# Count the responder's first-half work per responder key, for tests of the validated
+# initiation hand-off (J1880c). Never enable in a shipped build.
+test-counters = []
+
 [dependencies]
 aead = { workspace = true }
 blake2 = { workspace = true }

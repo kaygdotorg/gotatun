@@ -65,6 +65,7 @@ zerocopy = { workspace = true, features = ["derive", "std"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+gotatun-noise = { workspace = true, features = ["test-counters"] }
 criterion = { workspace = true, features = ["html_reports"] }
 gotatun = { workspace = true, features = ["socket"] }
 hex = { workspace = true }
@@ -128,3 +129,6 @@ tun = ["dep:tun", "dep:wintun-bindings", "tokio/net"]
 # UDP GRO appears to be broken on Windows.
 # In some cases it fails to return UDP_COALESCED_INFO
 windows-gro = []
+# Count the responder's first-half work per responder key, for tests of the validated
+# initiation hand-off (J1880c). Never enable in a shipped build.
+test-counters = ["gotatun-noise/test-counters"]
