@@ -170,6 +170,12 @@ pub(crate) struct Connection<T: DeviceTransports> {
 
     /// The task that reads traffic from the TUN device.
     outgoing: Task,
+
+    /// The buffered UDP send and receive tasks, which own the socket. Dropping their last
+    /// handle only aborts them, and the runtime may drop the socket later on another worker,
+    /// so [`Self::stop`] stops them itself: a rebind on the same port right after the stop (a
+    /// key-only change) then finds the port free.
+    udp_tasks: [Arc<Task>; 2],
 }
 
 impl<T: DeviceTransports> Connection<T> {
@@ -211,6 +217,7 @@ impl<T: DeviceTransports> Connection<T> {
         let buffered_udp_tx = BufferedUdpSend::new(MAX_PACKET_BUFS, udp_tx.clone());
 
         let buffered_udp_rx = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp_rx, pool.clone());
+        let udp_tasks = [buffered_udp_tx.send_task(), buffered_udp_rx.recv_task()];
 
         // Start DAITA/hooks tasks
         #[cfg(feature = "daita")]
@@ -268,6 +275,7 @@ impl<T: DeviceTransports> Connection<T> {
             incoming,
             timers,
             outgoing,
+            udp_tasks,
         });
 
         Ok(())
@@ -919,9 +927,17 @@ impl<T: DeviceTransports> Connection<T> {
             incoming,
             timers,
             outgoing,
+            udp_tasks,
         } = self;
         drop(udp);
 
         join!(incoming.stop(), timers.stop(), outgoing.stop(),);
+        // The packet tasks held the other handles on the buffered UDP tasks, and stopping them
+        // dropped those, so these are the last ones. DAITA hooks keep a send handle until the
+        // next set-up replaces them; then the task is left to the runtime as before. Stopping
+        // them here closes the socket before this returns.
+        for task in udp_tasks {
+            Task::stop_shared(task).await;
+        }
     }
 }

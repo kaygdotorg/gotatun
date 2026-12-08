@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One TUN frame that fails to decode (`InvalidData`) or that the device refuses (`InvalidInput`) no
   longer stops the buffered TUN reader or sender. Only a gone device stops them. A closed TUN
   descriptor (`EBADF`) now counts as a gone device on every Unix, not only on Linux.
+- Stopping a connection now closes its UDP socket before it returns. A reconfiguration that
+  keeps the port (for example a new private key through UAPI `set`) could fail with
+  "Address already in use" while the old socket was still being released.
 
 
 ## [0.10.3] - 2026-11-09
