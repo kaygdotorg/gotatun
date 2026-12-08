@@ -491,6 +491,17 @@ fn rx_stamp_of<R: UdpRecv>(_udp_rx: &R, recv_buf: &R::RecvManyBuf, index: usize)
     R::rx_timestamp_ns(recv_buf, index)
 }
 
+/// The validated first half `udp_rx` computed for the initiation at `index` of its last batch,
+/// if it handed one (#260, J1880c; see [`UdpRecv::take_validated_init`]). Like [`rx_stamp_of`],
+/// this names the receiver's type for a value whose type is only `impl UdpRecv`.
+fn validated_init_of<R: UdpRecv>(
+    _udp_rx: &R,
+    recv_buf: &mut R::RecvManyBuf,
+    index: usize,
+) -> Option<Box<crate::noise::handshake::ValidatedInit>> {
+    R::take_validated_init(recv_buf, index)
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// Marks code running inside the UDP receive task, so tests can check what it never does.
@@ -2745,12 +2756,21 @@ impl<T: DeviceTransports> DeviceState<T> {
             let mut received = received_packets.drain(..).enumerate();
             handshake_backlog.start_turn();
             loop {
-                let (rx_ns, addr, verified) =
+                // `handed` is the validated first half the receiver computed for an initiation
+                // (J1880c). It rides through the backlog next to the packet, never instead of
+                // it: MAC1 and, under load, MAC2/cookie still judge the packet.
+                let (rx_ns, addr, verified, mut handed) =
                     if let Some((packet_index, (src_buf, addr))) = received.next() {
                         let Ok(message) = src_buf.try_into_wg() else {
                             continue;
                         };
-                        let Some(message) = handshake_backlog.offer(message, addr, &rate_limiter)
+                        let handed = if matches!(message, WgKind::HandshakeInit(_)) {
+                            validated_init_of(&udp_rx, &mut udp_recv_buf, packet_index)
+                        } else {
+                            None
+                        };
+                        let Some(message) =
+                            handshake_backlog.offer(message, addr, &rate_limiter, handed)
                         else {
                             continue;
                         };
@@ -2759,17 +2779,21 @@ impl<T: DeviceTransports> DeviceState<T> {
                         } else {
                             0
                         };
-                        (rx_ns, addr, Ok(message))
-                    } else if let Some((src_buf, addr)) =
+                        (rx_ns, addr, Ok(message), None)
+                    } else if let Some((src_buf, addr, handed)) =
                         handshake_backlog.serve(&mut packet_pool, &rate_limiter)
                     {
-                        (0, addr, rate_limiter.verify_packet(addr, src_buf))
+                        (0, addr, rate_limiter.verify_packet(addr, src_buf), handed)
                     } else {
                         break;
                     };
                 let parsed_packet = match verified {
                     Ok(packet) => packet,
                     Err(TunnResult::WriteToNetwork(WgKind::CookieReply(cookie))) => {
+                        // A cookie instead of a response: the state is no longer needed. Drop
+                        // (and so wipe) it now, not after the awaits below (J1880c, review
+                        // finding 3).
+                        drop(handed.take());
                         for run in std::mem::take(&mut incoming_runs).into_values() {
                             Self::flush_incoming_run(
                                 &mut incoming_pending,
@@ -2789,7 +2813,10 @@ impl<T: DeviceTransports> DeviceState<T> {
                             .map_err(Error::IoError)?;
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        drop(handed.take());
+                        continue;
+                    }
                 };
 
                 if !matches!(&parsed_packet, WgKind::Data(_)) && !incoming_runs.is_empty() {
@@ -2812,22 +2839,30 @@ impl<T: DeviceTransports> DeviceState<T> {
                 }
 
                 // An initiation's first half (one X25519 exchange and the static-key decryption)
-                // is computed here to find its peer and handed to that peer's consume step, so it
-                // is not computed twice (#260, J1851 experiment 3). It lives for this packet only:
-                // the consume step borrows it, and it is dropped (and so wiped in place) right
+                // finds its peer and is handed to that peer's consume step, so it is not computed
+                // twice (#260, J1851 experiment 3). The receiver may already have computed it
+                // (J1880c): that state is used only if it matches this device's static key and
+                // this exact packet, checked before the lookup so the lookup key is the one a
+                // recomputation would give; otherwise it is dropped and the half recomputed. It
+                // is boxed, so the consume step borrows it and it is dropped (and so wiped) right
                 // after that step or at the end of this iteration (J1880 F1).
                 let mut validated_init = None;
                 let peer = match &parsed_packet {
                     WgKind::HandshakeInit(p) => {
-                        parse_handshake_anon_validated(&private_key, &public_key, p)
-                            .ok()
-                            .and_then(|validated| {
-                                let peer = packet_lookup.peer_by_key(&x25519::PublicKey::from(
-                                    validated.peer_static_public(),
-                                ));
-                                validated_init = Some(validated);
-                                peer
-                            })
+                        let state = match handed.take() {
+                            Some(state) if state.matches(&public_key, p) => Some(state),
+                            other => {
+                                drop(other);
+                                parse_handshake_anon_validated(&private_key, &public_key, p).ok()
+                            }
+                        };
+                        state.and_then(|validated| {
+                            let peer = packet_lookup.peer_by_key(&x25519::PublicKey::from(
+                                validated.peer_static_public(),
+                            ));
+                            validated_init = Some(validated);
+                            peer
+                        })
                     }
                     WgKind::HandshakeResp(p) => packet_lookup.peer_by_index(p.receiver_idx.get()),
                     WgKind::CookieReply(p) => packet_lookup.peer_by_index(p.receiver_idx.get()),
@@ -2945,9 +2980,9 @@ impl<T: DeviceTransports> DeviceState<T> {
                             addr,
                             validated_init.as_deref(),
                         );
-                        // Assign, do not `take()`: assignment drops the value where it lies, so its
-                        // zeroizing drop wipes these bytes. `take()` would move a copy out to be
-                        // wiped and leave the original bytes in this slot (J1880 round 2).
+                        // Drop the state now, before the awaits below. Assignment drops it where
+                        // it lies (J1880 round 2); since J1880c the slot holds only a pointer and
+                        // the drop wipes the heap bytes it points to.
                         #[expect(
                             unused_assignments,
                             reason = "the assignment is for its in-place drop, not a later read"

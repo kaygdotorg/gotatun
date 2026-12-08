@@ -41,6 +41,8 @@ use crate::tun::{IpRecv, IpSend, MtuWatcher};
 #[cfg(target_os = "linux")]
 mod aqm;
 pub mod mock;
+#[cfg(target_os = "linux")]
+mod validated_handoff;
 
 /// A TUN test double that drains each immediately ready run in packet order.
 #[derive(Clone)]

@@ -36,6 +36,13 @@
 //! Data first, with a bounded handshake share, also keeps a handshake storm from stalling every
 //! peer's packets: a turn used to run a whole batch of key agreements (64 × ~100 µs) before the
 //! next datagram.
+//!
+//! An initiation may come with the validated first half its receiver already computed (see
+//! `UdpRecv::take_validated_init`, J1880c). It waits next to its bytes, boxed, so the queue moves
+//! a pointer and never a copy of the secret-derived state, and it is dropped (wiped) with its
+//! entry on every path: served, a bad MAC1, a full queue, or the queue itself being dropped
+//! when the device stops. It never replaces a check: [`HandshakeBacklog::serve`] hands it back
+//! next to the rebuilt packet, which still goes through MAC1 and, under load, MAC2/cookie.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -44,6 +51,7 @@ use std::time::{Duration, Instant};
 
 use zerocopy::IntoBytes;
 
+use crate::noise::handshake::ValidatedInit;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::packet::{Packet, PacketBufPool, WgHandshakeInit, WgKind};
 
@@ -52,6 +60,8 @@ use crate::packet::{Packet, PacketBufPool, WgHandshakeInit, WgKind};
 /// wireguard-go's handshake queue size. Every entry is a copy of at most one initiation (148
 /// bytes) plus its source, so a full queue is about 180 KiB and holds no packet buffers. A
 /// legitimate initiator whose message is dropped retries after five seconds, as after a loss.
+/// An entry may also own a handed validated state (about 240 bytes of heap, J1880c), so a queue
+/// full of admitted initiations is about 420 KiB.
 pub(crate) const HANDSHAKE_BACKLOG_CAPACITY: usize = 1024;
 
 /// Waiting handshake messages at which the device is under load: an eighth of the queue.
@@ -80,12 +90,15 @@ pub(crate) const UNDER_LOAD_BACKLOG: u64 = (HANDSHAKE_BACKLOG_CAPACITY / 8) as u
 /// it cannot be counted, and short enough that data waits at most this long behind handshakes.
 pub(crate) const SERVE_BUDGET: Duration = Duration::from_millis(1);
 
-/// One queued handshake message: its bytes and where it came from.
+/// One queued handshake message: its bytes, where it came from, and the validated first half
+/// its receiver handed over, if any.
 struct Queued {
     /// Large enough for an initiation; a response uses the first 92 bytes.
     bytes: [u8; WgHandshakeInit::LEN],
     len: u8,
     source: SocketAddr,
+    /// Only ever set for an initiation. Wiped when the entry is dropped.
+    validated: Option<Box<ValidatedInit>>,
 }
 
 /// The receive task's handshake queue; see the module doc.
@@ -112,22 +125,27 @@ impl HandshakeBacklog {
     /// Take one received message: data and cookie replies come back to be processed now; a
     /// handshake message is queued (valid MAC1) or dropped (bad MAC1, or a full queue), and
     /// `None` comes back.
+    ///
+    /// `validated` is the initiation's handed first half, if its receiver gave one. It is
+    /// queued with the initiation, or dropped (and wiped) with it. Any other message never has
+    /// one; one passed with it is dropped here.
     pub(crate) fn offer(
         &mut self,
         message: WgKind,
         source: SocketAddr,
         rate_limiter: &RateLimiter,
+        validated: Option<Box<ValidatedInit>>,
     ) -> Option<WgKind> {
         match message {
             WgKind::HandshakeInit(init) => {
                 if rate_limiter.mac1_valid(&init) {
-                    self.push((*init).as_bytes(), source, rate_limiter);
+                    self.push((*init).as_bytes(), source, rate_limiter, validated);
                 }
                 None
             }
             WgKind::HandshakeResp(resp) => {
                 if rate_limiter.mac1_valid(&resp) {
-                    self.push((*resp).as_bytes(), source, rate_limiter);
+                    self.push((*resp).as_bytes(), source, rate_limiter, None);
                 }
                 None
             }
@@ -135,8 +153,15 @@ impl HandshakeBacklog {
         }
     }
 
-    /// Queue one MAC1-valid handshake message, or drop it when the queue is full.
-    fn push(&mut self, message: &[u8], source: SocketAddr, rate_limiter: &RateLimiter) {
+    /// Queue one MAC1-valid handshake message, or drop it (with its handed state) when the
+    /// queue is full.
+    fn push(
+        &mut self,
+        message: &[u8],
+        source: SocketAddr,
+        rate_limiter: &RateLimiter,
+        validated: Option<Box<ValidatedInit>>,
+    ) {
         if self.queue.len() >= HANDSHAKE_BACKLOG_CAPACITY {
             // A full queue is load by any measure; say so even if nothing is served this turn.
             rate_limiter.note_handshake_backlog(self.queue.len());
@@ -155,6 +180,7 @@ impl HandshakeBacklog {
             bytes,
             len: u8::try_from(message.len()).expect("a handshake message is under 256 bytes"),
             source,
+            validated,
         });
     }
 
@@ -163,16 +189,18 @@ impl HandshakeBacklog {
         self.serving_since = None;
     }
 
-    /// The oldest waiting message, rebuilt in a pool buffer, or `None` when the queue is empty
-    /// or this turn's [`SERVE_BUDGET`] is spent.
+    /// The oldest waiting message, rebuilt in a pool buffer, with its source and its handed
+    /// validated state, or `None` when the queue is empty or this turn's [`SERVE_BUDGET`] is
+    /// spent.
     ///
     /// Reports the backlog (counting this message) to `rate_limiter` first, so the caller's
-    /// `verify_packet` decides cookie or not on the queue as it is now.
+    /// `verify_packet` decides cookie or not on the queue as it is now. The caller still runs
+    /// that check on the packet; the state only rides along.
     pub(crate) fn serve(
         &mut self,
         pool: &mut PacketBufPool,
         rate_limiter: &RateLimiter,
-    ) -> Option<(Packet, SocketAddr)> {
+    ) -> Option<(Packet, SocketAddr, Option<Box<ValidatedInit>>)> {
         if self.queue.is_empty() {
             return None;
         }
@@ -188,7 +216,7 @@ impl HandshakeBacklog {
         packet
             .buf_mut()
             .extend_from_slice(&queued.bytes[..usize::from(queued.len)]);
-        Some((packet, queued.source))
+        Some((packet, queued.source, queued.validated))
     }
 }
 
@@ -240,7 +268,7 @@ mod tests {
         let (mut accepted, mut cookies) = (0, 0);
         loop {
             backlog.start_turn();
-            let Some((packet, from)) = backlog.serve(pool, limiter) else {
+            let Some((packet, from, _)) = backlog.serve(pool, limiter) else {
                 break;
             };
             match limiter.verify_packet(from, packet) {
@@ -265,7 +293,7 @@ mod tests {
             for _ in 0..4 {
                 assert!(
                     backlog
-                        .offer(initiation(&mut tunn), source(), &limiter)
+                        .offer(initiation(&mut tunn), source(), &limiter, None)
                         .is_none()
                 );
             }
@@ -284,7 +312,7 @@ mod tests {
         let mut backlog = HandshakeBacklog::new();
         let mut pool = PacketBufPool::new_lazy(64);
         for _ in 0..UNDER_LOAD_BACKLOG {
-            backlog.offer(initiation(&mut tunn), source(), &limiter);
+            backlog.offer(initiation(&mut tunn), source(), &limiter, None);
         }
         assert_eq!(backlog.queue.len(), UNDER_LOAD_BACKLOG as usize);
         let (accepted, cookies) = serve_all(&mut backlog, &mut pool, &limiter);
@@ -299,7 +327,7 @@ mod tests {
         let mut backlog = HandshakeBacklog::new();
         let mut pool = PacketBufPool::new_lazy(64);
         for _ in 0..UNDER_LOAD_BACKLOG - 1 {
-            backlog.offer(initiation(&mut tunn), source(), &limiter);
+            backlog.offer(initiation(&mut tunn), source(), &limiter, None);
         }
         let (accepted, cookies) = serve_all(&mut backlog, &mut pool, &limiter);
         assert_eq!((accepted, cookies), (UNDER_LOAD_BACKLOG as usize - 1, 0));
@@ -315,11 +343,11 @@ mod tests {
             unreachable!()
         };
         forged.mac1[0] ^= 1;
-        backlog.offer(WgKind::HandshakeInit(forged), source(), &limiter);
+        backlog.offer(WgKind::HandshakeInit(forged), source(), &limiter, None);
         assert!(backlog.is_empty());
 
         for _ in 0..HANDSHAKE_BACKLOG_CAPACITY + 10 {
-            backlog.offer(initiation(&mut tunn), source(), &limiter);
+            backlog.offer(initiation(&mut tunn), source(), &limiter, None);
         }
         assert_eq!(backlog.queue.len(), HANDSHAKE_BACKLOG_CAPACITY);
         assert_eq!(backlog.dropped, 10);
@@ -333,7 +361,7 @@ mod tests {
         let mut backlog = HandshakeBacklog::new();
         let mut pool = PacketBufPool::new_lazy(64);
         for _ in 0..3 {
-            backlog.offer(initiation(&mut tunn), source(), &limiter);
+            backlog.offer(initiation(&mut tunn), source(), &limiter, None);
         }
         backlog.start_turn();
         assert!(backlog.serve(&mut pool, &limiter).is_some());
@@ -343,6 +371,90 @@ mod tests {
         assert_eq!(backlog.queue.len(), 2);
         backlog.start_turn();
         assert!(backlog.serve(&mut pool, &limiter).is_some());
+    }
+
+    /// A handed validated state rides with its initiation and comes back once, with it, when
+    /// the initiation is served; it is dropped (and so wiped) with its initiation on a bad
+    /// MAC1, on a full queue, and when the queue itself is dropped, as when the device stops
+    /// (J1880c, invariants I5 and I11).
+    #[test]
+    fn handed_states_ride_along_and_are_dropped_on_every_path() {
+        use crate::noise::handshake::{parse_handshake_anon_validated, test_counters};
+        let responder = x25519::StaticSecret::random();
+        let responder_public = x25519::PublicKey::from(&responder);
+        let key = *responder_public.as_bytes();
+        let limiter = RateLimiter::new(&responder_public, UNDER_LOAD_BACKLOG);
+        let initiator = x25519::StaticSecret::random();
+        let initiator_public = x25519::PublicKey::from(&initiator);
+        let mut tunn = Tunn::new(
+            initiator,
+            responder_public,
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&initiator_public, UNDER_LOAD_BACKLOG)),
+        );
+        let state_of = |message: &WgKind| {
+            let WgKind::HandshakeInit(init) = message else {
+                unreachable!("only initiations carry state")
+            };
+            Some(parse_handshake_anon_validated(&responder, &responder_public, init).unwrap())
+        };
+        let mut pool = PacketBufPool::new_lazy(64);
+
+        // Bad MAC1: dropped with its state.
+        let WgKind::HandshakeInit(mut forged) = initiation(&mut tunn) else {
+            unreachable!()
+        };
+        forged.mac1[0] ^= 1;
+        let forged = WgKind::HandshakeInit(forged);
+        let state = state_of(&forged);
+        backlog_offer(&mut HandshakeBacklog::new(), forged, &limiter, state);
+        assert_eq!(test_counters::live_validated(&key), 0);
+
+        // Queued, then served once with its own packet.
+        let mut backlog = HandshakeBacklog::new();
+        let message = initiation(&mut tunn);
+        let state = state_of(&message);
+        backlog_offer(&mut backlog, message, &limiter, state);
+        assert_eq!(test_counters::live_validated(&key), 1);
+        backlog.start_turn();
+        let (packet, _, state) = backlog.serve(&mut pool, &limiter).expect("one waiting");
+        let Ok(WgKind::HandshakeInit(init)) = packet.try_into_wg() else {
+            unreachable!()
+        };
+        assert!(state.expect("its state").matches(&responder_public, &init));
+        assert_eq!(test_counters::live_validated(&key), 0);
+
+        // A full queue drops the newcomer and its state.
+        for _ in 0..HANDSHAKE_BACKLOG_CAPACITY {
+            backlog.offer(initiation(&mut tunn), source(), &limiter, None);
+        }
+        let message = initiation(&mut tunn);
+        let state = state_of(&message);
+        backlog_offer(&mut backlog, message, &limiter, state);
+        assert_eq!(test_counters::live_validated(&key), 0);
+
+        // Dropping the queue (the device stopping) drops every waiting state.
+        let mut backlog = HandshakeBacklog::new();
+        for _ in 0..3 {
+            let message = initiation(&mut tunn);
+            let state = state_of(&message);
+            backlog_offer(&mut backlog, message, &limiter, state);
+        }
+        assert_eq!(test_counters::live_validated(&key), 3);
+        drop(backlog);
+        assert_eq!(test_counters::live_validated(&key), 0);
+    }
+
+    /// Offer `message` with its handed state; a handshake never comes straight back.
+    fn backlog_offer(
+        backlog: &mut HandshakeBacklog,
+        message: WgKind,
+        limiter: &RateLimiter,
+        state: Option<Box<ValidatedInit>>,
+    ) {
+        assert!(backlog.offer(message, source(), limiter, state).is_none());
     }
 
     /// Data and cookie replies are not handshake work: they come straight back.
@@ -357,7 +469,7 @@ mod tests {
         packet.buf_mut().extend_from_slice(cookie.as_bytes());
         let kind = packet.try_into_wg().unwrap();
         assert!(matches!(
-            backlog.offer(kind, source(), &limiter),
+            backlog.offer(kind, source(), &limiter, None),
             Some(WgKind::CookieReply(_))
         ));
         assert!(backlog.is_empty());
